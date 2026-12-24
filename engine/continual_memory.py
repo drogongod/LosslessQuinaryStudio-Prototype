@@ -822,7 +822,21 @@ class ContinualMemoryBridge:
 
     def _load_or_init(self) -> dict:
         if self.store_path.is_file():
-            return json.loads(self.store_path.read_text(encoding="utf-8"))
+            try:
+                data = json.loads(self.store_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("facts"), list):
+                    return data
+            except (OSError, json.JSONDecodeError):
+                pass
+            # Automatic crash recovery from .bak snapshot if primary store was corrupted
+            if self.backup_path.is_file():
+                try:
+                    bak = json.loads(self.backup_path.read_text(encoding="utf-8"))
+                    if isinstance(bak, dict) and isinstance(bak.get("facts"), list):
+                        _write_json_atomic(self.store_path, bak)
+                        return bak
+                except (OSError, json.JSONDecodeError):
+                    pass
         state = {
             "schema_version": MEMORY_SCHEMA_VERSION,
             "created_utc": _utc_now(),
@@ -1032,3 +1046,56 @@ class ContinualMemoryBridge:
         for f in self.state.get("facts", []):
             pairs.append((f"What is {f['key']}?", f"{f['key']} is {f['value']}."))
         return pairs
+
+    # -----------------------------------------------------------------------
+    # Persistent Cross-Restart Session Continuity (Anti-Amnesia)
+    # -----------------------------------------------------------------------
+
+    @property
+    def session_path(self) -> Path:
+        return self.memory_dir / "session_history.json"
+
+    def _load_session_doc(self) -> dict:
+        if self.session_path.is_file():
+            try:
+                return json.loads(self.session_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        return {"schema_version": MEMORY_SCHEMA_VERSION, "updated_utc": _utc_now(), "turns": []}
+
+    def append_turn(self, user_text: str, assistant_text: str, max_stored_turns: int = 64) -> int:
+        """Persist a (user, assistant) chat turn atomically so the model never wakes up blank."""
+        doc = self._load_session_doc()
+        turns: List[dict] = doc.setdefault("turns", [])
+        turns.append({
+            "utc": _utc_now(),
+            "user": user_text,
+            "assistant": assistant_text,
+        })
+        if len(turns) > max_stored_turns:
+            doc["turns"] = turns[-max_stored_turns:]
+        doc["updated_utc"] = _utc_now()
+        _write_json_atomic(self.session_path, doc)
+        return len(doc["turns"])
+
+    def get_recent_turns(self, max_turns: int = 8) -> List[Dict[str, str]]:
+        """Restore the last `max_turns` chat exchanges formatted as role/content messages."""
+        doc = self._load_session_doc()
+        turns = doc.get("turns", [])[-max(0, int(max_turns)) :]
+        msgs: List[Dict[str, str]] = []
+        for t in turns:
+            if t.get("user"):
+                msgs.append({"role": "user", "content": str(t["user"])})
+            if t.get("assistant"):
+                msgs.append({"role": "assistant", "content": str(t["assistant"])})
+        return msgs
+
+    def clear_turns(self) -> None:
+        """Clear saved conversation turns while keeping all taught continual facts untouched."""
+        _write_json_atomic(
+            self.session_path,
+            {"schema_version": MEMORY_SCHEMA_VERSION, "updated_utc": _utc_now(), "turns": []},
+        )
+
+    def session_turn_count(self) -> int:
+        return len(self._load_session_doc().get("turns", []))

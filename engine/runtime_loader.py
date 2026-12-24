@@ -440,6 +440,89 @@ def _unpack_packed_to_torch_fp32(
     return w[:, :cols] if cols != k_pad else w
 
 
+def _pack_torch_matrix_radix(w_f32, base: int = 5, digits: int = 2) -> dict:
+    """Pack a 2D float32 growth matrix into balanced Base-5 (4-bit nibbles) or Base-3 (2-bit trits)."""
+    import torch
+
+    rows, cols = int(w_f32.shape[0]), int(w_f32.shape[1])
+    elems_per_byte = 4 if base == 3 else 2
+    k_pad = ((cols + elems_per_byte - 1) // elems_per_byte) * elems_per_byte
+    plane_row_bytes = k_pad // elems_per_byte
+    max_q = (base ** digits - 1) // 2
+    half = base // 2
+
+    w = w_f32.detach().to(dtype=torch.float32)
+    if k_pad != cols:
+        w_pad = torch.zeros((rows, k_pad), dtype=torch.float32, device=w.device)
+        w_pad[:, :cols] = w
+    else:
+        w_pad = w
+
+    amax = w_pad.abs().amax(dim=1)
+    scales = torch.where(amax > 0.0, amax / float(max_q), torch.zeros_like(amax))
+    inv_scales = torch.where(scales > 0.0, 1.0 / scales, torch.zeros_like(scales))
+    q = torch.round(w_pad * inv_scales.unsqueeze(1)).to(torch.int32).clamp(-max_q, max_q)
+
+    # Measure quantization fidelity on unpadded columns
+    w_hat = (q.to(torch.float32) * scales.unsqueeze(1))[:, :cols]
+    sq_err = float(((w - w_hat) ** 2).sum().item())
+    sq_ref = float((w ** 2).sum().item())
+
+    packed = torch.empty((rows, digits, plane_row_bytes), dtype=torch.uint8, device=w.device)
+    rem = q.clone()
+    for d_lsb in range(digits):
+        rm = torch.remainder(rem, base)
+        rm = torch.where(rm > half, rm - base, rm)
+        rem = (rem - rm) // base
+        d_msb = (digits - 1) - d_lsb
+        if base == 3:
+            codes = torch.where(rm == 0, 0, torch.where(rm > 0, 1, 2)).to(torch.uint8)
+            c4 = codes.reshape(rows, plane_row_bytes, 4)
+            packed[:, d_msb, :] = c4[:, :, 0] | (c4[:, :, 1] << 2) | (c4[:, :, 2] << 4) | (c4[:, :, 3] << 6)
+        else:
+            codes = (rm + 2).to(torch.uint8)
+            c2 = codes.reshape(rows, plane_row_bytes, 2)
+            packed[:, d_msb, :] = c2[:, :, 0] | (c2[:, :, 1] << 4)
+
+    return {
+        "packed": packed.contiguous(),
+        "scales": scales.contiguous(),
+        "rows": rows,
+        "cols": cols,
+        "k_pad": k_pad,
+        "base": base,
+        "digits": digits,
+        "sq_err": sq_err,
+        "sq_ref": sq_ref,
+    }
+
+
+def _unpack_torch_matrix_radix(packed, scales, rows: int, cols: int, k_pad: int, base: int, digits: int):
+    import torch
+
+    dev = packed.device
+    if base == 3:
+        lut = torch.tensor([0, 1, -1, 0], dtype=torch.int16, device=dev)
+        p = packed.to(torch.int16)
+        digits_t = torch.stack(
+            (lut[p & 0x3], lut[(p >> 2) & 0x3], lut[(p >> 4) & 0x3], lut[(p >> 6) & 0x3]),
+            dim=-1,
+        ).reshape(rows, digits, k_pad)
+    else:
+        p = packed.to(torch.int16)
+        n0 = p & 0xF
+        n1 = (p >> 4) & 0xF
+        d0 = torch.where(n0 <= 4, n0 - 2, torch.zeros_like(n0))
+        d1 = torch.where(n1 <= 4, n1 - 2, torch.zeros_like(n1))
+        digits_t = torch.stack((d0, d1), dim=-1).reshape(rows, digits, k_pad)
+
+    q = torch.zeros((rows, k_pad), dtype=torch.int32, device=dev)
+    for d_msb in range(digits):
+        q = q * base + digits_t[:, d_msb, :].to(torch.int32)
+    w = q.to(torch.float32) * scales.unsqueeze(1)
+    return w[:, :cols] if cols != k_pad else w
+
+
 def build_studio_packed_linear_class():
     """Lazily build the PyTorch StudioPackedLinear nn.Module class."""
     import torch
@@ -450,6 +533,7 @@ def build_studio_packed_linear_class():
         def __init__(self, shard_id: str, in_features: int, out_features: int, rank: int, alpha: float) -> None:
             super().__init__()
             self.shard_id = shard_id
+            self.kind = "lora_shard"
             self.rank = int(rank)
             self.alpha = float(alpha)
             self.scaling = self.alpha / float(max(1, self.rank))
@@ -467,6 +551,7 @@ def build_studio_packed_linear_class():
         def __init__(self, shard_id: str, in_features: int, out_features: int, delta_hidden: int) -> None:
             super().__init__()
             self.shard_id = shard_id
+            self.kind = "neuron_expansion"
             self.delta_hidden = int(delta_hidden)
             self.frozen = False
             self.w_in = nn.Parameter(torch.empty((self.delta_hidden, in_features), dtype=torch.float32))
@@ -477,6 +562,51 @@ def build_studio_packed_linear_class():
         def forward(self, x):
             x_f = x.to(self.w_in.dtype)
             return F.linear(F.silu(F.linear(x_f, self.w_in)), self.w_out)
+
+    class PackedRadixGrowthBlock(nn.Module):
+        """Frozen growth shard stored natively in balanced Base-5 (4-bit) or Base-3 (2-bit) uint8!"""
+
+        def __init__(
+            self,
+            shard_id: str,
+            kind: str,
+            in_features: int,
+            out_features: int,
+            inner_dim: int,
+            base: int,
+            digits: int,
+            scaling: float,
+            p1, s1, k_pad1: int,
+            p2, s2, k_pad2: int,
+        ) -> None:
+            super().__init__()
+            self.shard_id = shard_id
+            self.kind = kind
+            self.in_features = int(in_features)
+            self.out_features = int(out_features)
+            self.inner_dim = int(inner_dim)
+            self.base = int(base)
+            self.digits = int(digits)
+            self.scaling = float(scaling)
+            self.k_pad1 = int(k_pad1)
+            self.k_pad2 = int(k_pad2)
+            self.frozen = True
+            self.register_buffer("p1", p1, persistent=True)
+            self.register_buffer("s1", s1, persistent=True)
+            self.register_buffer("p2", p2, persistent=True)
+            self.register_buffer("s2", s2, persistent=True)
+
+        def forward(self, x):
+            x_f = x.to(dtype=torch.float32)
+            w1 = _unpack_torch_matrix_radix(self.p1, self.s1, self.inner_dim, self.in_features, self.k_pad1, self.base, self.digits)
+            h = F.linear(x_f, w1)
+            del w1
+            if self.kind == "neuron_expansion":
+                h = F.silu(h)
+            w2 = _unpack_torch_matrix_radix(self.p2, self.s2, self.out_features, self.inner_dim, self.k_pad2, self.base, self.digits)
+            y = F.linear(h, w2)
+            del w2
+            return (y * self.scaling) if self.kind == "lora_shard" else y
 
     class StudioPackedLinear(nn.Module):
         """Zero-BF16-copy packed Base-3/Base-5 linear layer with dynamic parameter growth overlays."""
@@ -527,6 +657,57 @@ def build_studio_packed_linear_class():
             self.growth_blocks.append(blk)
             return delta_hidden * (self.in_features + self.out_features)
 
+        def add_packed_radix_shard(self, shard_id: str, kind: str, inner_dim: int, base: int, digits: int, scaling: float, p1, s1, k_pad1: int, p2, s2, k_pad2: int) -> None:
+            dev = self.w_packed.device
+            blk = PackedRadixGrowthBlock(
+                shard_id, kind, self.in_features, self.out_features, inner_dim,
+                base, digits, scaling,
+                p1.to(dev), s1.to(dev), k_pad1,
+                p2.to(dev), s2.to(dev), k_pad2,
+            )
+            self.growth_blocks.append(blk)
+
+        def pack_frozen_shard_in_place(self, shard_id: str, base: int, digits: int) -> Optional[dict]:
+            """Convert a frozen FP32 growth block in-place into a compact Base-5/Base-3 PackedRadixGrowthBlock."""
+            for idx, blk in enumerate(self.growth_blocks):
+                if blk.shard_id != shard_id or isinstance(blk, PackedRadixGrowthBlock):
+                    continue
+                if not blk.frozen:
+                    raise PermissionError(f"Freeze shard {shard_id} before packing to Base-{base}.")
+                if getattr(blk, "kind", "") == "lora_shard":
+                    r1 = _pack_torch_matrix_radix(blk.A, base=base, digits=digits)
+                    r2 = _pack_torch_matrix_radix(blk.B, base=base, digits=digits)
+                    inner_dim = blk.rank
+                    scaling = blk.scaling
+                else:
+                    r1 = _pack_torch_matrix_radix(blk.w_in, base=base, digits=digits)
+                    r2 = _pack_torch_matrix_radix(blk.w_out, base=base, digits=digits)
+                    inner_dim = blk.delta_hidden
+                    scaling = 1.0
+                packed_blk = PackedRadixGrowthBlock(
+                    shard_id, blk.kind, self.in_features, self.out_features, inner_dim,
+                    base, digits, scaling,
+                    r1["packed"], r1["scales"], r1["k_pad"],
+                    r2["packed"], r2["scales"], r2["k_pad"],
+                )
+                self.growth_blocks[idx] = packed_blk
+                return {
+                    "kind": blk.kind,
+                    "inner_dim": inner_dim,
+                    "base": base,
+                    "digits": digits,
+                    "scaling": scaling,
+                    "k_pad1": r1["k_pad"],
+                    "k_pad2": r2["k_pad"],
+                    "p1": r1["packed"].detach().cpu(),
+                    "s1": r1["scales"].detach().cpu(),
+                    "p2": r2["packed"].detach().cpu(),
+                    "s2": r2["scales"].detach().cpu(),
+                    "sq_err": r1["sq_err"] + r2["sq_err"],
+                    "sq_ref": r1["sq_ref"] + r2["sq_ref"],
+                }
+            return None
+
         def freeze_shard(self, shard_id: str) -> None:
             for blk in self.growth_blocks:
                 if blk.shard_id == shard_id:
@@ -534,11 +715,17 @@ def build_studio_packed_linear_class():
                     for p in blk.parameters():
                         p.requires_grad_(False)
 
-        def _base_forward(self, x_2d):
+        def _base_forward(self, x_2d, need_input_grad: bool = False):
             dev = self.w_packed.device
             n_tok = x_2d.shape[0]
-            # Fast native DLL path for single-token decode (seq == 1)
-            if n_tok == 1:
+            # Fast native DLL path ONLY when no autograd graph is needed, seq == 1, and exact G=128 ABI matches
+            if (
+                not need_input_grad
+                and n_tok == 1
+                and self.group_size == 128
+                and self.w_packed.is_contiguous()
+                and self.w_scale.is_contiguous()
+            ):
                 x_f32 = x_2d[0].to(device=dev, dtype=torch.float32).contiguous()
                 if self.k_pad != self.in_features:
                     x_f32 = F.pad(x_f32, (0, self.k_pad - self.in_features))
@@ -584,12 +771,15 @@ def build_studio_packed_linear_class():
                             y_out = y_out + self.bias_buf
                         return y_out.unsqueeze(0)
 
-            # Prefill (seq > 1) or fallback: transiently unpack & immediately free temporary FP32 weight
-            w_tmp = _unpack_packed_to_torch_fp32(
-                self.w_packed, self.w_scale,
-                self.out_features, self.in_features, self.k_pad,
-                self.base, self.digits, self.group_size,
-            )
+            # Prefill (seq > 1), gradient-flow pass, or non-G128 fallback:
+            # Unpack frozen base weights strictly under no_grad() (zero grad on base weights!),
+            # then run F.linear so upstream growth-shard gradients flow cleanly when training!
+            with torch.no_grad():
+                w_tmp = _unpack_packed_to_torch_fp32(
+                    self.w_packed, self.w_scale,
+                    self.out_features, self.in_features, self.k_pad,
+                    self.base, self.digits, self.group_size,
+                )
             y = F.linear(x_2d.to(device=dev, dtype=torch.float32), w_tmp, self.bias_buf)
             del w_tmp
             return y
@@ -600,9 +790,13 @@ def build_studio_packed_linear_class():
             dev = self.w_packed.device
             orig_shape = x.shape[:-1]
             x_2d = x.reshape(-1, self.in_features)
+            need_input_grad = bool(torch.is_grad_enabled() and x_2d.requires_grad)
 
-            with torch.no_grad():
-                y = self._base_forward(x_2d)
+            if need_input_grad:
+                y = self._base_forward(x_2d, need_input_grad=True)
+            else:
+                with torch.no_grad():
+                    y = self._base_forward(x_2d, need_input_grad=False)
 
             if len(self.growth_blocks) > 0:
                 x_local = x_2d.to(device=dev)
@@ -615,7 +809,71 @@ def build_studio_packed_linear_class():
 
             return y.reshape(*orig_shape, self.out_features).to(device=orig_dev, dtype=orig_dtype)
 
-    return StudioPackedLinear
+    class GrowableDenseLinear(nn.Module):
+        """Growable wrapper for frozen 100% Bit-Exact Lossless (.lqs) linear layers!"""
+
+        def __init__(self, base_linear: nn.Linear) -> None:
+            super().__init__()
+            self.in_features = int(base_linear.in_features)
+            self.out_features = int(base_linear.out_features)
+            self.register_buffer("w_frozen", base_linear.weight.detach(), persistent=True)
+            if base_linear.bias is not None:
+                self.register_buffer("bias_buf", base_linear.bias.detach(), persistent=True)
+            else:
+                self.bias_buf = None
+            self.growth_blocks = nn.ModuleList()
+
+        @property
+        def w_packed(self):
+            return self.w_frozen
+
+        def add_lora_shard(self, shard_id: str, rank: int, alpha: float) -> int:
+            blk = LoRAGrowthBlock(shard_id, self.in_features, self.out_features, rank, alpha).to(self.w_frozen.device)
+            self.growth_blocks.append(blk)
+            return rank * (self.in_features + self.out_features)
+
+        def add_neuron_expansion(self, shard_id: str, delta_hidden: int) -> int:
+            blk = NeuronExpansionBlock(shard_id, self.in_features, self.out_features, delta_hidden).to(self.w_frozen.device)
+            self.growth_blocks.append(blk)
+            return delta_hidden * (self.in_features + self.out_features)
+
+        def add_packed_radix_shard(self, shard_id: str, kind: str, inner_dim: int, base: int, digits: int, scaling: float, p1, s1, k_pad1: int, p2, s2, k_pad2: int) -> None:
+            dev = self.w_frozen.device
+            blk = PackedRadixGrowthBlock(
+                shard_id, kind, self.in_features, self.out_features, inner_dim,
+                base, digits, scaling,
+                p1.to(dev), s1.to(dev), k_pad1,
+                p2.to(dev), s2.to(dev), k_pad2,
+            )
+            self.growth_blocks.append(blk)
+
+        def pack_frozen_shard_in_place(self, shard_id: str, base: int, digits: int) -> Optional[dict]:
+            return StudioPackedLinear.pack_frozen_shard_in_place(self, shard_id, base, digits)
+
+        def freeze_shard(self, shard_id: str) -> None:
+            for blk in self.growth_blocks:
+                if blk.shard_id == shard_id:
+                    blk.frozen = True
+                    for p in blk.parameters():
+                        p.requires_grad_(False)
+
+        def forward(self, x):
+            orig_dev = x.device
+            orig_dtype = x.dtype
+            dev = self.w_frozen.device
+            orig_shape = x.shape[:-1]
+            x_2d = x.reshape(-1, self.in_features).to(device=dev)
+            y = F.linear(x_2d.to(self.w_frozen.dtype), self.w_frozen, self.bias_buf).to(dtype=torch.float32)
+            if len(self.growth_blocks) > 0:
+                delta = None
+                for blk in self.growth_blocks:
+                    d = blk(x_2d)
+                    delta = d if delta is None else (delta + d)
+                if delta is not None:
+                    y = y + delta
+            return y.reshape(*orig_shape, self.out_features).to(device=orig_dev, dtype=orig_dtype)
+
+    return StudioPackedLinear, GrowableDenseLinear
 
 
 class StudioLiveModel:
@@ -677,14 +935,36 @@ class StudioLiveModel:
 
     def _build_and_load_model(self, hf_cfg):
         import torch
+        import transformers
         from transformers import AutoModelForCausalLM
 
-        StudioPackedLinear = build_studio_packed_linear_class()
+        StudioPackedLinear, GrowableDenseLinear = build_studio_packed_linear_class()
+
+        # Resolve the config's own named architecture class directly when possible,
+        # instead of going through AutoModelForCausalLM.from_config()'s full lazy
+        # registry walk (_LazyAutoMapping.keys()/__iter__ eagerly imports every
+        # *other* registered model's config module too). One unrelated model
+        # integration with a broken/missing optional dependency (seen on a real
+        # machine: an incomplete xLSTM install missing `mlstm_kernels`) then makes
+        # loading fail for every model, Qwen included, even though nothing about
+        # loading Qwen itself needed that import.
+        model_cls = None
+        for arch_name in getattr(hf_cfg, "architectures", None) or []:
+            base_name = arch_name[:-5] if arch_name.endswith("Model") else arch_name
+            for candidate in (arch_name, f"{base_name}ForConditionalGeneration", f"{base_name}ForCausalLM"):
+                model_cls = getattr(transformers, candidate, None)
+                if model_cls is not None:
+                    break
+            if model_cls is not None:
+                break
 
         with torch.device("meta"):
-            model = AutoModelForCausalLM.from_config(hf_cfg, torch_dtype=torch.bfloat16)
+            if model_cls is not None:
+                model = model_cls._from_config(hf_cfg, torch_dtype=torch.bfloat16)
+            else:
+                model = AutoModelForCausalLM.from_config(hf_cfg, torch_dtype=torch.bfloat16)
 
-        # Determine hybrid GPU budget (keep ~70% of free VRAM for packed weights + KV cache + growth headroom)
+        # Determine hybrid GPU budget (keep ~65% of free VRAM for packed weights + KV cache + growth headroom)
         gpu_budget_bytes = 0
         if self.device_target == "vram" and self.has_cuda:
             gpu_budget_bytes = 1 << 60
@@ -697,7 +977,7 @@ class StudioLiveModel:
         packed_count = 0
         raw_count = 0
 
-        # Helper to resolve module path & replace Linear with StudioPackedLinear
+        # Helper to resolve module path (also supports Qwen2.5-Omni thinker.* / multimodal language_model.*)
         def _set_submodule(root, dotted: str, new_mod) -> None:
             parts = dotted.split(".")
             cur = root
@@ -711,14 +991,26 @@ class StudioLiveModel:
                 cur = getattr(cur, p)
             return cur
 
+        def _resolve_mod_path(raw_mod_path: str) -> Optional[str]:
+            candidates = [raw_mod_path]
+            for prefix in ("thinker.", "language_model."):
+                if raw_mod_path.startswith(prefix):
+                    candidates.append(raw_mod_path[len(prefix):])
+            for cand in candidates:
+                try:
+                    _get_submodule(model, cand)
+                    return cand
+                except AttributeError:
+                    continue
+            return None
+
         consumed_biases = set()
         for name, tinfo in tensors.items():
             enc = tinfo["encoding"]
             if enc.startswith("lqp1_") and name.endswith(".weight"):
-                mod_name = name[:-len(".weight")]
-                try:
-                    _get_submodule(model, mod_name)
-                except AttributeError:
+                raw_mod = name[:-len(".weight")]
+                mod_name = _resolve_mod_path(raw_mod)
+                if mod_name is None:
                     continue
                 pt = self.reader.read_packed_tensor(name)
                 est_bytes = len(pt["packed_bytes"]) + len(pt["scales_bytes"])
@@ -728,7 +1020,7 @@ class StudioLiveModel:
                 else:
                     target_dev = torch.device("cpu")
 
-                bias_name = f"{mod_name}.bias"
+                bias_name = f"{raw_mod}.bias"
                 bias_t = None
                 if bias_name in tensors:
                     b_raw, b_dt, b_shape = self.reader.read_raw_tensor_bytes(bias_name)
@@ -749,35 +1041,79 @@ class StudioLiveModel:
                 tensor = tensor.to(dtype=torch.bfloat16 if self.primary_device.type == "cuda" else torch.float32)
             tensor = tensor.to(self.primary_device)
 
-            parts = name.split(".")
-            try:
-                parent = _get_submodule(model, ".".join(parts[:-1])) if len(parts) > 1 else model
-                attr = parts[-1]
-                if hasattr(parent, "_parameters") and attr in parent._parameters:
-                    parent._parameters[attr] = torch.nn.Parameter(tensor, requires_grad=False)
-                elif hasattr(parent, "_buffers") and attr in parent._buffers:
-                    parent._buffers[attr] = tensor
-                raw_count += 1
-            except AttributeError:
+            resolved = None
+            for cand_name in (
+                name,
+                name[len("thinker."):] if name.startswith("thinker.") else "",
+                name[len("language_model."):] if name.startswith("language_model.") else "",
+            ):
+                if not cand_name:
+                    continue
+                parts = cand_name.split(".")
+                try:
+                    parent = _get_submodule(model, ".".join(parts[:-1])) if len(parts) > 1 else model
+                    attr = parts[-1]
+                    if (hasattr(parent, "_parameters") and attr in parent._parameters) or (
+                        hasattr(parent, "_buffers") and attr in parent._buffers
+                    ):
+                        resolved = (parent, attr)
+                        break
+                except AttributeError:
+                    continue
+            if resolved is None:
                 continue
+            parent, attr = resolved
+            if hasattr(parent, "_parameters") and attr in parent._parameters:
+                parent._parameters[attr] = torch.nn.Parameter(tensor, requires_grad=False)
+            elif hasattr(parent, "_buffers") and attr in parent._buffers:
+                parent._buffers[attr] = tensor
+            raw_count += 1
 
-        # Tie lm_head weights if configured and lm_head remained meta
+        # Tie lm_head weights explicitly if lm_head remained on meta (Qwen2.5-3B / Gemma).
+        # Composite multimodal models (e.g. Qwen2.5-Omni's thinker/talker/token2wav
+        # wrapper) have no single top-level embedding table and raise
+        # NotImplementedError here by design -- their real tying already happened
+        # inside the submodule copied above via its own thinker.*-prefixed tensors,
+        # so skipping this defensive fixup for them is correct, not a loss of coverage.
+        try:
+            out_emb = model.get_output_embeddings()
+            in_emb = model.get_input_embeddings()
+        except NotImplementedError:
+            out_emb = in_emb = None
+        if out_emb is not None and in_emb is not None and hasattr(out_emb, "weight") and out_emb.weight.is_meta:
+            out_emb.weight = in_emb.weight
         if getattr(hf_cfg, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
             try:
                 model.tie_weights()
             except Exception:
                 pass
 
+        # If this is a 100% Bit-Exact Lossless (.lqs) seed (packed_count == 0), wrap transformer
+        # Linear layers in GrowableDenseLinear so parameter growth & Lucy local learning work identically!
+        if packed_count == 0:
+            linear_targets = [
+                (lname, mod)
+                for lname, mod in model.named_modules()
+                if isinstance(mod, torch.nn.Linear) and lname != "lm_head" and not mod.weight.is_meta
+            ]
+            for lname, lin_mod in linear_targets:
+                _set_submodule(model, lname, GrowableDenseLinear(lin_mod))
+
         # Recompute rotary embedding inv_freq accurately (never zero-fill RoPE buffers!)
+        # Use get_text_config() for the hidden_size/num_attention_heads fallback: on a
+        # composite multimodal config (e.g. Qwen2.5-Omni) those live under a nested
+        # text sub-config, not as flat top-level attributes on hf_cfg itself.
+        text_cfg = hf_cfg.get_text_config() if hasattr(hf_cfg, "get_text_config") else hf_cfg
         for mod in model.modules():
             inv_f = getattr(mod, "inv_freq", None)
             if isinstance(inv_f, torch.Tensor) and inv_f.is_meta:
                 dim = (
                     getattr(mod, "dim", None)
                     or getattr(hf_cfg, "head_dim", None)
-                    or (int(hf_cfg.hidden_size) // max(1, int(hf_cfg.num_attention_heads)))
+                    or getattr(text_cfg, "head_dim", None)
+                    or (int(getattr(text_cfg, "hidden_size", 0) or 0) // max(1, int(getattr(text_cfg, "num_attention_heads", 0) or 1)))
                 )
-                base_theta = float(getattr(mod, "base", None) or getattr(hf_cfg, "rope_theta", 10000.0))
+                base_theta = float(getattr(mod, "base", None) or getattr(hf_cfg, "rope_theta", None) or getattr(text_cfg, "rope_theta", 10000.0))
                 inv_freq = 1.0 / (
                     base_theta ** (torch.arange(0, int(dim), 2, dtype=torch.float32, device=self.primary_device) / float(dim))
                 )
@@ -839,19 +1175,34 @@ class StudioLiveModel:
             state = torch.load(str(pt_path), map_location="cpu", weights_only=True)
             shard_id = entry["shard_id"]
             kind = entry["kind"]
+            is_radix_packed = bool(entry.get("packed_radix"))
             for lname in entry.get("layers", {}):
                 mod = self.packed_modules.get(lname)
                 if mod is None:
                     continue
-                if kind == "lora_shard":
-                    mod.add_lora_shard(shard_id, int(entry["rank"]), float(entry["alpha"]))
+                if is_radix_packed and lname in state and "p1" in state[lname]:
+                    st = state[lname]
+                    pr = entry["packed_radix"]
+                    mod.add_packed_radix_shard(
+                        shard_id=shard_id,
+                        kind=kind,
+                        inner_dim=int(st["inner_dim"]),
+                        base=int(pr["base"]),
+                        digits=int(pr["digits"]),
+                        scaling=float(st["scaling"]),
+                        p1=st["p1"], s1=st["s1"], k_pad1=int(st["k_pad1"]),
+                        p2=st["p2"], s2=st["s2"], k_pad2=int(st["k_pad2"]),
+                    )
                 else:
-                    mod.add_neuron_expansion(shard_id, int(entry["delta_hidden"]))
-                blk = mod.growth_blocks[-1]
-                if lname in state:
-                    blk.load_state_dict(state[lname])
-                if entry.get("frozen", False):
-                    mod.freeze_shard(shard_id)
+                    if kind == "lora_shard":
+                        mod.add_lora_shard(shard_id, int(entry["rank"]), float(entry["alpha"]))
+                    else:
+                        mod.add_neuron_expansion(shard_id, int(entry["delta_hidden"]))
+                    blk = mod.growth_blocks[-1]
+                    if lname in state:
+                        blk.load_state_dict(state[lname])
+                    if entry.get("frozen", False):
+                        mod.freeze_shard(shard_id)
             restored += 1
         if restored:
             s = self.growth_bank.summary()
@@ -930,6 +1281,69 @@ class StudioLiveModel:
                 frozen_ids.append(sid)
         return frozen_ids
 
+    def pack_frozen_shards_to_radix(self, base: Optional[int] = None, digits: int = 2) -> List[dict]:
+        """Consolidate all frozen FP32 PyTorch shards into native Base-5 or Base-3 packed shards!"""
+        import hashlib
+        import torch
+
+        use_base = int(base if base is not None else self.cfg.get("base", 5))
+        if use_base not in (3, 5):
+            raise ValueError(f"Unsupported radix base: {use_base}")
+
+        packed_results: List[dict] = []
+        for entry in self.growth_bank.list_shards():
+            if not entry.get("frozen", False) or entry.get("packed_radix"):
+                continue
+            sid = entry["shard_id"]
+            old_wfile = entry.get("weights_file")
+            old_bytes = int(entry.get("storage_bytes", 0))
+            packed_state = {}
+            sq_err = 0.0
+            sq_ref = 0.0
+            for lname, mod in self.packed_modules.items():
+                res = mod.pack_frozen_shard_in_place(sid, base=use_base, digits=digits)
+                if res is not None:
+                    sq_err += res.pop("sq_err")
+                    sq_ref += res.pop("sq_ref")
+                    packed_state[lname] = res
+            if not packed_state:
+                continue
+
+            new_wfile = f"{sid}_b{use_base}d{digits}.lqg.pt"
+            dst = self.growth_dir / new_wfile
+            tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+            torch.save(packed_state, str(tmp))
+            os.replace(tmp, dst)
+            new_bytes = dst.stat().st_size
+            # Clean up old FP32 .pt file once packed replacement is atomically committed
+            if old_wfile and old_wfile != new_wfile:
+                old_p = self.growth_dir / old_wfile
+                if old_p.is_file():
+                    try:
+                        old_p.unlink()
+                    except OSError:
+                        pass
+
+            h = hashlib.sha256(dst.read_bytes()).hexdigest().upper()
+            entry["weights_file"] = new_wfile
+            entry["storage_bytes"] = new_bytes
+            entry["packed_base5"] = (use_base == 5)
+            entry["packed_radix"] = {"base": use_base, "digits": digits}
+            entry["frozen_sha256"] = h
+            self.growth_bank._save_manifest()
+            rel_l2 = math.sqrt(sq_err / sq_ref) if sq_ref > 0.0 else 0.0
+            packed_results.append({
+                "shard_id": sid,
+                "base": use_base,
+                "digits": digits,
+                "old_bytes": old_bytes,
+                "new_bytes": new_bytes,
+                "compression_ratio": round(new_bytes / max(1, old_bytes), 3),
+                "rel_l2": round(rel_l2, 5),
+                "frozen_sha256": h,
+            })
+        return packed_results
+
     def _active_trainable_params(self):
         params = []
         active_ids = set()
@@ -979,8 +1393,13 @@ class StudioLiveModel:
         if full_ids.shape[1] <= prefix_len:
             return {"status": "SKIPPED", "mode": "local_plasticity", "reason": "target_empty"}
 
-        # Identify the top-most active grown modules that match model hidden dimension for local residual alignment
-        lm_head = self.model.get_output_embeddings()
+        # Identify the top-most active grown modules that match model hidden dimension for local residual alignment.
+        # Composite multimodal models (no single top-level embedding table) raise
+        # NotImplementedError here; degrade to "no targets found" rather than crash.
+        try:
+            lm_head = self.model.get_output_embeddings()
+        except NotImplementedError:
+            lm_head = None
         hidden_dim = int(lm_head.weight.shape[1]) if lm_head is not None else 0
         local_targets = []
         for lname, mod in self.packed_modules.items():

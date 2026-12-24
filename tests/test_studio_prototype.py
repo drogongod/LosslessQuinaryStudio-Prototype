@@ -172,7 +172,7 @@ def run_all_tests() -> int:
         assert scan["tensor_count"] == 4, scan
         assert scan["total_params"] == (64 * 256 + 64 * 128 + 10 + 128), scan
         assert scan["linear_share"] > 0.9, scan
-        print(f"[PASS 1/8] Quick scan OK: {scan['tensor_count']} tensors, {scan['total_params']} params, linear_share={scan['linear_share']:.3f}")
+        print(f"[PASS 1/10] Quick scan OK: {scan['tensor_count']} tensors, {scan['total_params']} params, linear_share={scan['linear_share']:.3f}")
 
         # 2. Lossless Exact (stop=4) in Base-3 & Base-5 -> raw_bits_mismatch == 0
         for base in (3, 5):
@@ -183,7 +183,7 @@ def run_all_tests() -> int:
             assert rec["peak_rss_under_cap"] is True and rec["peak_rss_mb"] < 512.0, rec
             assert out_lqs.is_file() and out_lqs.stat().st_size > 0
             print(
-                f"[PASS 2/8] Lossless Base-{base}: raw_bits_mismatch=0 | "
+                f"[PASS 2/10] Lossless Base-{base}: raw_bits_mismatch=0 | "
                 f"ratio={rec['ratio_vs_orig']:.4f}x | neg_zeros={rec['neg_zero_count']} | peak_rss={rec['peak_rss_mb']} MB"
             )
 
@@ -200,7 +200,7 @@ def run_all_tests() -> int:
             assert l2_by_stop[2] < l2_by_stop[1], f"Base-{base} D=3 vs D=2 error not strictly monotonic: {l2_by_stop}"
             assert l2_by_stop[1] < l2_by_stop[0], f"Base-{base} D=2 vs D=1 error not strictly monotonic: {l2_by_stop}"
             print(
-                f"[PASS 3/8] Packed Base-{base} strictly monotonic L2 error: "
+                f"[PASS 3/10] Packed Base-{base} strictly monotonic L2 error: "
                 f"D=3={l2_by_stop[2]:.6f} < D=2={l2_by_stop[1]:.6f} < D=1={l2_by_stop[0]:.6f}"
             )
 
@@ -247,7 +247,7 @@ def run_all_tests() -> int:
         )
         assert proc.returncode == 0, f"launch_model.py --self-test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
         assert "LAUNCHER_SELF_TEST_PASS" in proc.stdout, proc.stdout
-        print(f"[PASS 4/8] Packaged model + 0-warning C lib + launcher oracle:\n  " + proc.stdout.strip().replace("\n", "\n  "))
+        print(f"[PASS 4/10] Packaged model + 0-warning C lib + launcher oracle:\n  " + proc.stdout.strip().replace("\n", "\n  "))
 
         # Also test Base-3 package launcher self-test!
         pkg_b3 = tmp / "packaged_qwen_b3_d2"
@@ -267,7 +267,7 @@ def run_all_tests() -> int:
             check=False,
         )
         assert proc3.returncode == 0 and "LAUNCHER_SELF_TEST_PASS" in proc3.stdout, proc3.stdout + proc3.stderr
-        print(f"[PASS 5/8] Base-3 RAM package + C oracle: {proc3.stdout.strip().splitlines()[-1]}")
+        print(f"[PASS 5/10] Base-3 RAM package + C oracle: {proc3.stdout.strip().splitlines()[-1]}")
 
         # 6. Read-only source guard + Cancel cleanup check
         guard_tripped = False
@@ -289,7 +289,7 @@ def run_all_tests() -> int:
         assert not cancel_out.exists(), "Cancelled run left output file behind!"
         leftover_tmps = list(tmp.glob(".cancelled_run.*.tmp"))
         assert not leftover_tmps, f"Cancelled run left temp files behind: {leftover_tmps}"
-        print(f"[PASS 6/8] Read-only guard & Cancel cleanup OK | Peak RSS={pkg_rec['peak_rss_mb']} MB (< 1024 MB cap)")
+        print(f"[PASS 6/10] Read-only guard & Cancel cleanup OK | Peak RSS={pkg_rec['peak_rss_mb']} MB (< 1024 MB cap)")
 
         # 7. On-disk Base-5 & Base-3 seed verification (--verify-seed + --info)
         for label, pdir in (("Base-5", pkg_dir), ("Base-3", pkg_b3)):
@@ -309,7 +309,7 @@ def run_all_tests() -> int:
             check=False,
         )
         assert proc_info.returncode == 0 and "Freed Space" in proc_info.stdout, proc_info.stdout + proc_info.stderr
-        print("[PASS 7/8] Base-5 & Base-3 Seed Integrity (--verify-seed: SHA-256 + C DLL + on-disk .lqp oracle) PASS")
+        print("[PASS 7/10] Base-5 & Base-3 Seed Integrity (--verify-seed: SHA-256 + C DLL + on-disk .lqp oracle) PASS")
 
         # 8. Parameter Growth + Lucy Backprop-Free Local Learning + Base-5/Base-3 Radix Consolidation + Continual Memory
         from engine.continual_memory import ContinualMemoryBridge, ParameterGrowthBank
@@ -433,9 +433,231 @@ def run_all_tests() -> int:
 
         gs = gbank_reloaded.summary()
         print(
-            f"[PASS 8/8] Parameter Growth (+{gs['total_grown_params']:,} params, LoRA+Neurons, zero-init=0.00e+00) "
+            f"[PASS 8/10] Parameter Growth (+{gs['total_grown_params']:,} params, LoRA+Neurons, zero-init=0.00e+00) "
             f"+ Lucy Local Plasticity (loss {loc1['loss_before']:.4f}->{loc2['loss_after']:.4f}) "
             f"+ Base-5/Base-3 Radix Consolidation + Frozen Seal + Post-Growth Seed Verify PASS"
+        )
+
+        # 9. Cross-restart Session Continuity (anti-amnesia) + GPU proof harness CLI smoke test
+        assert mem_reloaded.append_turn("Hi Lucy, remember my workshop beacon.", "I remember: Obsidian-Quinary-4090.") == 1
+        assert mem_reloaded.append_turn("Let's keep growing Base-5.", "Ready—our Base-5 seed is sealed and intact.") == 2
+        mem_restart = ContinualMemoryBridge(pkg_dir / "memory")
+        restored_msgs = mem_restart.get_recent_turns(max_turns=4)
+        assert len(restored_msgs) == 4 and "Obsidian-Quinary-4090" in restored_msgs[1]["content"], restored_msgs
+        mem_restart.clear_turns()
+        assert mem_restart.session_turn_count() == 0
+        # Clearing conversation turns MUST NEVER erase taught continual-learning facts!
+        assert len(mem_restart.list_facts()) == 3
+
+        gpu_harness = STUDIO_ROOT / "tests" / "bench_seed_grow_learn_gpu.py"
+        assert gpu_harness.is_file(), f"Missing GPU proof harness: {gpu_harness}"
+        proc_gh = subprocess.run(
+            [sys.executable, "-B", str(gpu_harness), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_gh.returncode == 0 and "--bases" in proc_gh.stdout, proc_gh.stdout + proc_gh.stderr
+        print("[PASS 9/10] Cross-restart session continuity (anti-amnesia) + GPU Seed-Grow-Learn harness CLI PASS")
+
+        # 10. Adversarial Foundation Hardening Stress Tests
+        import ctypes as _ct
+
+        # 10a. Non-128-multiple K tail test (K=100 and K=193) on compiled native C DLL for BOTH Base-5 & Base-3
+        for K_tail in (100, 193):
+            M_tail = 7
+            gpr_tail = (K_tail + 127) // 128
+            k_pad_tail = gpr_tail * 128
+            x_tail = [math.sin(0.31 * c + 0.17) for c in range(K_tail)]
+            scales_tail = [0.25 + 0.07 * ((r * gpr_tail + g) % 5) for r in range(M_tail) for g in range(gpr_tail)]
+            x_c = (_ct.c_float * K_tail)(*x_tail)
+            sc_c = (_ct.c_float * len(scales_tail))(*scales_tail)
+
+            # Base-5 (D=2), LQP1 plane_row_bytes = k_pad // 2, x strictly length K_tail
+            D_b5 = 2
+            prb_b5 = k_pad_tail // 2
+            packed_b5 = bytearray(M_tail * D_b5 * prb_b5)
+            for idx_b in range(len(packed_b5)):
+                lo = (idx_b * 3 + 1) % 5
+                hi = (idx_b * 7 + 2) % 5
+                packed_b5[idx_b] = (hi << 4) | lo
+            y_b5_c = (_ct.c_float * M_tail)()
+            rc_b5 = cpu_lib.studio_cpu_matvec_b5_g128(
+                (_ct.c_uint8 * len(packed_b5)).from_buffer(packed_b5),
+                sc_c,
+                x_c,
+                y_b5_c,
+                M_tail,
+                K_tail,
+                D_b5,
+            )
+            assert rc_b5 == 0, f"Base-5 tail K={K_tail} failed rc={rc_b5}"
+            worst_b5_tail = 0.0
+            for r in range(M_tail):
+                tot = 0.0
+                for g in range(gpr_tail):
+                    c0 = g * 128
+                    c1 = min(c0 + 128, K_tail)
+                    g_acc = 0.0
+                    for c in range(c0, c1):
+                        q = 0
+                        for d_msb in range(D_b5):
+                            bv = packed_b5[(r * D_b5 + d_msb) * prb_b5 + (c >> 1)]
+                            nib = (bv & 0xF) if ((c & 1) == 0) else ((bv >> 4) & 0xF)
+                            q = q * 5 + ((nib - 2) if nib <= 4 else 0)
+                        g_acc += q * x_tail[c]
+                    tot += g_acc * scales_tail[r * gpr_tail + g]
+                worst_b5_tail = max(worst_b5_tail, abs(float(y_b5_c[r]) - tot))
+            assert worst_b5_tail < 1e-4, f"Base-5 tail K={K_tail} diff={worst_b5_tail}"
+
+            # Base-3 (D=3), LQP1 plane_row_bytes = k_pad // 4, x strictly length K_tail
+            D_b3 = 3
+            prb_b3 = k_pad_tail // 4
+            packed_b3 = bytearray(M_tail * D_b3 * prb_b3)
+            for idx_b in range(len(packed_b3)):
+                t0 = (idx_b + 0) % 3
+                t1 = (idx_b + 1) % 3
+                t2 = (idx_b + 2) % 3
+                t3 = (idx_b * 2) % 3
+                packed_b3[idx_b] = t0 | (t1 << 2) | (t2 << 4) | (t3 << 6)
+            y_b3_c = (_ct.c_float * M_tail)()
+            rc_b3 = cpu_lib.studio_cpu_matvec_b3_g128(
+                (_ct.c_uint8 * len(packed_b3)).from_buffer(packed_b3),
+                sc_c,
+                x_c,
+                y_b3_c,
+                M_tail,
+                K_tail,
+                D_b3,
+            )
+            assert rc_b3 == 0, f"Base-3 tail K={K_tail} failed rc={rc_b3}"
+            trit_lut = (0, 1, -1, 0)
+            worst_b3_tail = 0.0
+            for r in range(M_tail):
+                tot = 0.0
+                for g in range(gpr_tail):
+                    c0 = g * 128
+                    c1 = min(c0 + 128, K_tail)
+                    g_acc = 0.0
+                    for c in range(c0, c1):
+                        q = 0
+                        for d_msb in range(D_b3):
+                            code = (packed_b3[(r * D_b3 + d_msb) * prb_b3 + (c >> 2)] >> ((c & 3) * 2)) & 0x3
+                            q = q * 3 + trit_lut[code]
+                        g_acc += q * x_tail[c]
+                    tot += g_acc * scales_tail[r * gpr_tail + g]
+                worst_b3_tail = max(worst_b3_tail, abs(float(y_b3_c[r]) - tot))
+            assert worst_b3_tail < 1e-4, f"Base-3 tail K={K_tail} diff={worst_b3_tail}"
+
+        # 10b. Corrupted/invalid Base-5 nibbles (0x5..0xF) & Base-3 trit code 3 MUST clamp to 0.0f
+        M_inv, K_inv = 4, 128
+        x_inv = (_ct.c_float * K_inv)(*[1.25 + 0.01 * i for i in range(K_inv)])
+        sc_inv = (_ct.c_float * M_inv)(*[2.0] * M_inv)
+        # All nibbles in 0x5..0xF -> every Base-5 digit must decode to 0 -> y == 0.0
+        bad_b5 = bytearray([(0x5 + (i % 11)) | ((0xF - (i % 11)) << 4) for i in range(M_inv * 2 * (K_inv // 2))])
+        y_inv_b5 = (_ct.c_float * M_inv)()
+        assert cpu_lib.studio_cpu_matvec_b5_g128(
+            (_ct.c_uint8 * len(bad_b5)).from_buffer(bad_b5), sc_inv, x_inv, y_inv_b5, M_inv, K_inv, 2
+        ) == 0
+        assert max(abs(float(y_inv_b5[i])) for i in range(M_inv)) == 0.0, "Invalid Base-5 nibbles did not clamp to 0!"
+        # All 2-bit trits == 3 (0xFF) -> every Base-3 digit must decode to 0 -> y == 0.0
+        bad_b3 = bytearray([0xFF] * (M_inv * 2 * (K_inv // 4)))
+        y_inv_b3 = (_ct.c_float * M_inv)()
+        assert cpu_lib.studio_cpu_matvec_b3_g128(
+            (_ct.c_uint8 * len(bad_b3)).from_buffer(bad_b3), sc_inv, x_inv, y_inv_b3, M_inv, K_inv, 2
+        ) == 0
+        assert max(abs(float(y_inv_b3[i])) for i in range(M_inv)) == 0.0, "Invalid Base-3 trit code 3 did not clamp to 0!"
+
+        # 10c. Tampered Base-5 seed detection: 1-bit flip in .lqp MUST fail --verify-seed!
+        tampered_seed_pkg = tmp / "tampered_seed_pkg"
+        shutil.copytree(pkg_dir, tampered_seed_pkg)
+        ts_cfg = json.loads((tampered_seed_pkg / "runtime_config.json").read_text(encoding="utf-8"))
+        ts_weights = tampered_seed_pkg / ts_cfg["weights_file"]
+        raw_w = bytearray(ts_weights.read_bytes())
+        raw_w[len(raw_w) // 2] ^= 0x01
+        ts_weights.write_bytes(bytes(raw_w))
+        proc_ts = subprocess.run(
+            [sys.executable, "-B", str(tampered_seed_pkg / "launch_model.py"), "--verify-seed"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_ts.returncode != 0 and "SEED_VERIFY_FAIL" in proc_ts.stdout, (
+            f"Tampered Base-5 seed was NOT rejected!\nSTDOUT:{proc_ts.stdout}\nSTDERR:{proc_ts.stderr}"
+        )
+
+        # 10d. Tampered frozen growth shard detection: 1-byte flip in sealed shard MUST fail --verify-seed!
+        tampered_shard_pkg = tmp / "tampered_shard_pkg"
+        shutil.copytree(pkg_dir, tampered_shard_pkg)
+        gman = json.loads((tampered_shard_pkg / "growth" / "growth_manifest.json").read_text(encoding="utf-8"))
+        frozen_entries = [e for e in gman.get("shards", []) if e.get("frozen")]
+        assert frozen_entries, "Expected at least one frozen shard in pkg_dir!"
+        shard_file = tampered_shard_pkg / "growth" / frozen_entries[0]["weights_file"]
+        shard_raw = bytearray(shard_file.read_bytes())
+        shard_raw[-1] ^= 0x01
+        shard_file.write_bytes(bytes(shard_raw))
+        proc_tsh = subprocess.run(
+            [sys.executable, "-B", str(tampered_shard_pkg / "launch_model.py"), "--verify-seed"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_tsh.returncode != 0 and "SEED_VERIFY_FAIL" in proc_tsh.stdout, (
+            f"Tampered frozen shard was NOT rejected!\nSTDOUT:{proc_tsh.stdout}\nSTDERR:{proc_tsh.stderr}"
+        )
+
+        # 10e. Lossless Bit-Exact .lqs seed packaging + --verify-seed PASS
+        pkg_lqs = tmp / "packaged_qwen_lossless_b5"
+        package_converted_model(
+            source_path=model_dir,
+            package_dir=pkg_lqs,
+            base=5,
+            precision_idx=4,
+            device_target="ram",
+            context_len=4096,
+            ram_budget_mb=512,
+        )
+        proc_lqs = subprocess.run(
+            [sys.executable, "-B", str(pkg_lqs / "launch_model.py"), "--verify-seed"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_lqs.returncode == 0 and "SEED_VERIFY_PASS" in proc_lqs.stdout, (
+            f"Lossless .lqs --verify-seed failed:\n{proc_lqs.stdout}\n{proc_lqs.stderr}"
+        )
+
+        # 10f. Power-loss / corrupt JSON recovery for continual_memory.json (.bak restore) & session_history.json
+        corrupt_mem_dir = tmp / "corrupt_mem_test"
+        shutil.copytree(pkg_dir / "memory", corrupt_mem_dir)
+        (corrupt_mem_dir / "continual_memory.json").write_text("{broken_power_loss", encoding="utf-8")
+        (corrupt_mem_dir / "session_history.json").write_text("{truncated_session", encoding="utf-8")
+        recovered_mem = ContinualMemoryBridge(corrupt_mem_dir)
+        assert len(recovered_mem.list_facts()) == 3, f"Failed to recover 3 facts from .bak: {recovered_mem.list_facts()}"
+        assert recovered_mem.recall("gpu_target")[0]["value"] == "RTX 4090"
+        assert recovered_mem.get_recent_turns(max_turns=4) == []
+        assert recovered_mem.append_turn("After power cut", "Still intact.") == 1
+
+        # 10g. Regression guards (Claude 2026-12-24 handoff):
+        #  - NO -mavx2/-mfma flags in any build script (runtime CPUID FMV prevents SIGILL on non-AVX2 CPUs)
+        #  - Dual-license commercial addendum preserved in LICENSE
+        for bscript in (
+            STUDIO_ROOT / "build_native_dlls.bat",
+            STUDIO_ROOT / "build_native_libs.sh",
+            pkg_dir / "native" / "build_native.bat",
+            pkg_dir / "native" / "build_native.sh",
+        ):
+            btxt = bscript.read_text(encoding="utf-8")
+            assert "-mavx2" not in btxt and "-mfma" not in btxt, f"Unsafe compile-time AVX2 flag found in {bscript}!"
+        cpu_c_txt = (STUDIO_ROOT / "native_src" / "studio_runtime_cpu.c").read_text(encoding="utf-8")
+        assert 'target("avx2,fma")' in cpu_c_txt and "__builtin_cpu_supports" in cpu_c_txt, "Missing runtime CPUID FMV!"
+        lic_txt = (pkg_dir / "LICENSE").read_text(encoding="utf-8")
+        assert "Dual-License Addendum" in lic_txt and "Commercial" in lic_txt, "Missing dual-license addendum in LICENSE!"
+
+        print(
+            "[PASS 10/10] Adversarial Foundation Hardening (K=100/193 C DLL tails, invalid nibble/trit clamping, "
+            "runtime CPUID FMV & zero -mavx2 flags, dual-license guard, 1-bit seed & frozen shard tamper rejection, "
+            "lossless .lqs seed verify, power-loss .bak recovery) PASS"
         )
         print("\nALL_STUDIO_PROTOTYPE_TESTS_PASS")
         return 0

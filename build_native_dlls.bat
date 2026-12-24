@@ -9,7 +9,7 @@ where gcc >nul 2>nul
 if errorlevel 1 (
     echo [WARN] gcc not found on PATH. Install MinGW-w64 / MSYS2 to build studio_runtime_cpu.dll.
 ) else (
-    echo [CPU] Compiling native_src\studio_runtime_cpu.c [-O3 -fopenmp -static, AVX2 runtime-dispatched]...
+    echo [CPU] Compiling portable standalone native_src\studio_runtime_cpu.c [-O3 -fopenmp -static; runtime AVX2+FMA CPUID dispatch]...
     gcc -O3 -fopenmp -Wall -Wextra -Werror -shared -static "%~dp0native_src\studio_runtime_cpu.c" -o "%~dp0native\studio_runtime_cpu.dll" -lm 2>nul || (
         gcc -O3 -Wall -Wextra -Werror -shared -static "%~dp0native_src\studio_runtime_cpu.c" -o "%~dp0native\studio_runtime_cpu.dll" -lm
     )

@@ -83,23 +83,18 @@ def _try_compile_cpu_native(src_c: Path, out_dir: Path, log_cb: Optional[Callabl
     if sys.platform != "win32":
         base_cmd.append("-fPIC")
 
-    # Try OpenMP multicore build first; fall back to single-threaded if the
-    # toolchain lacks libgomp. No -mavx2/-mfma compile flag is used anywhere:
-    # the AVX2+FMA kernels in studio_runtime_cpu.c are opted into that ISA via
-    # __attribute__((target("avx2,fma"))) on just those functions and are
-    # dispatched at runtime via __builtin_cpu_supports(), so a single binary
-    # is safe on both AVX2 and non-AVX2 hosts. Passing -mavx2/-mfma on the
-    # command line would instead raise the *baseline* ISA for the whole file,
-    # which is exactly what makes a dev-built binary SIGILL on a customer CPU
-    # without AVX2 -- do not reintroduce it here.
+    # Compile WITHOUT -mavx2/-mfma on the command line: studio_runtime_cpu.c uses
+    # GCC/Clang function multiversioning (__attribute__((target("avx2,fma"))))
+    # with a runtime CPUID check (__builtin_cpu_supports), so ONE portable binary
+    # runs fast on AVX2+FMA CPUs and never SIGILL-crashes on non-AVX2 CPUs/VMs.
     # On Windows (MinGW), -static is REQUIRED with -fopenmp so libgomp-1.dll /
     # libgcc_s_seh-1.dll / libwinpthread-1.dll are statically linked and the DLL
     # loads standalone on machines without MinGW on PATH.
     win_static = ["-static"] if sys.platform == "win32" else []
     win_tag = " -static" if sys.platform == "win32" else ""
     attempts = [
-        ([*base_cmd, "-fopenmp", *win_static, str(src_c), "-o", str(out_lib), "-lm"], f"-O3 -fopenmp{win_tag}"),
-        ([*base_cmd, *win_static, str(src_c), "-o", str(out_lib), "-lm"], f"-O3{win_tag}"),
+        ([*base_cmd, "-fopenmp", *win_static, str(src_c), "-o", str(out_lib), "-lm"], f"-O3 -fopenmp{win_tag} [runtime AVX2+FMA]"),
+        ([*base_cmd, *win_static, str(src_c), "-o", str(out_lib), "-lm"], f"-O3{win_tag} [runtime AVX2+FMA]"),
     ]
 
     last_err = ""
@@ -340,7 +335,10 @@ def _print_help() -> None:
         "  /grow [rank=8] [layers=mlp|attn|all|top4] [kind=lora|neurons] [neurons=32] [name=exp1]\n"
         "                         Grow brand-new trainable parameters onto the frozen Base-3/5 core\n"
         "  /freeze                Freeze active growth shard(s) (anti-forgetting seal)\n"
+        "  /pack-shards [base=5|3] [digits=2]\n"
+        "                         Pack frozen FP32 growth shards natively into Base-5 or Base-3!\n"
         "  /shards                Show base vs grown parameter counts, shards & freed headroom\n"
+        "  /seed                  Verify Base-5/Base-3 seed SHA-256 & frozen shard seals\n"
         "  /learn-local <prompt> => <target>\n"
         "                         Lucy-style BACKPROP-FREE local plasticity update on grown shard\n"
         "  /learn <prompt> => <target>\n"
@@ -351,7 +349,7 @@ def _print_help() -> None:
         "  /recall <query>        Query persistent continual memory\n"
         "  /forget <key>          Remove a fact from continual memory\n"
         "  /memory                List all persistent continual-learning facts\n"
-        "  /reset                 Clear current conversation history (keeps memory & grown params)\n"
+        "  /reset                 Clear saved conversation turns (keeps taught facts & grown params)\n"
         "  /help                  Show this command reference\n"
         "  /quit                  Exit launcher\n"
     )
@@ -376,7 +374,8 @@ def _handle_slash_command(
         return True
     if cmd == "/reset":
         history.clear()
-        print("[CHAT] Cleared conversation turn history (persistent memory & grown parameters kept).")
+        memory.clear_turns()
+        print("[CHAT] Cleared saved conversation turns (taught facts & grown parameters preserved).")
         return True
     if cmd == "/memory":
         facts = memory.list_facts()
@@ -453,6 +452,27 @@ def _handle_slash_command(
         ids = live_model.freeze_active_shards()
         print(f"[FREEZE] Sealed {len(ids)} shard(s) against forgetting: {ids}")
         return True
+    if cmd == "/pack-shards":
+        if live_model is None:
+            print("[PACK-SHARDS] Live PyTorch model not loaded.")
+            return True
+        kv = {}
+        for tok in shlex.split(arg):
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                kv[k.lower()] = v
+        b_opt = int(kv["base"]) if "base" in kv else None
+        d_opt = int(kv.get("digits", "2"))
+        packed = live_model.pack_frozen_shards_to_radix(base=b_opt, digits=d_opt)
+        if not packed:
+            print("[PACK-SHARDS] No unpacked frozen shards found. Run /freeze first.")
+        for pr in packed:
+            print(
+                f"[PACK-SHARDS PASS] {pr['shard_id']} -> Base-{pr['base']} D={pr['digits']} "
+                f"({pr['old_bytes']/1e6:.2f} MB -> {pr['new_bytes']/1e6:.2f} MB, "
+                f"ratio={pr['compression_ratio']}x, rel_l2={pr['rel_l2']})"
+            )
+        return True
     if cmd in ("/learn-local", "/learn"):
         if live_model is None:
             print("[LEARN] Live PyTorch model not loaded (install torch + transformers).")
@@ -502,6 +522,7 @@ def main() -> int:
     ap.add_argument("--lucy-dir", type=str, default=None, help="Optional lucy_r22 directory for live Colony bridge")
     ap.add_argument("--colony-path", type=str, default=None, help="Optional Lucy colony JSON path")
     ap.add_argument("--no-memory", action="store_true", help="Disable continual memory context injection")
+    ap.add_argument("--fresh-session", action="store_true", help="Start without loading prior session turns (keeps taught facts)")
     ap.add_argument("--self-test", action="store_true", help="Verify bundled native DLL/SO against exact oracle")
     ap.add_argument("--verify-archive", action="store_true", help="Verify on-disk .lqp weights via native C DLL")
     ap.add_argument("--verify-seed", action="store_true", help="Verify Base-5/Base-3 seed SHA-256, native DLL, disk oracle & frozen shards")
@@ -535,7 +556,7 @@ def main() -> int:
     print(f"Memory Target : {args.device.upper()} (context={args.context_len} tokens)")
     print(f"Parameters    : base={gs['base_param_count']:,} | grown=+{gs['total_grown_params']:,} | shards={gs['shard_count']}")
     print(f"Freed Space   : {gs['freed_headroom_bytes']/1e6:.2f} MB reclaimed for parameter growth")
-    print(f"Continual Mem : {len(memory.list_facts())} facts | bridge={memory.lucy_status}")
+    print(f"Continual Mem : {len(memory.list_facts())} facts | {memory.session_turn_count()} saved turns | bridge={memory.lucy_status}")
     print("=" * 72)
 
     if args.info:
@@ -557,7 +578,9 @@ def main() -> int:
         return 0
 
     live_model = StudioLiveModel(PKG_ROOT, device_target=args.device, context_len=args.context_len)
-    history: list = []
+    history: list = [] if args.fresh_session else memory.get_recent_turns(max_turns=8)
+    if history:
+        print(f"[CONTINUITY] Restored {len(history) // 2} previous turn(s) from memory/session_history.json.")
 
     def _run_turn(user_text: str) -> None:
         msgs = []
@@ -565,11 +588,13 @@ def main() -> int:
             ctx = memory.build_context_block(user_text)
             if ctx:
                 msgs.append({"role": "system", "content": ctx})
-        msgs.extend(history)
+        msgs.extend(history[-16:])
         msgs.append({"role": "user", "content": user_text})
         reply, stats = live_model.generate_reply(msgs, max_new_tokens=args.max_new_tokens)
         history.append({"role": "user", "content": user_text})
         history.append({"role": "assistant", "content": reply})
+        if not args.no_memory:
+            memory.append_turn(user_text, reply)
         print(f"\nAssistant> {reply}")
         print(
             f"  [{stats['generated_tokens']} tok @ {stats['decode_tok_s']} tok/s | "
@@ -707,7 +732,7 @@ def package_converted_model(
     build_bat = (
         "@echo off\n"
         "setlocal\n"
-        "echo Building standalone studio_runtime_cpu.dll (OpenMP+static, AVX2 runtime-dispatched)...\n"
+        "echo Building portable standalone studio_runtime_cpu.dll [-O3 -fopenmp -static; runtime AVX2+FMA CPUID dispatch]...\n"
         "gcc -O3 -fopenmp -Wall -Wextra -Werror -shared -static \"%~dp0src\\studio_runtime_cpu.c\" -o \"%~dp0studio_runtime_cpu.dll\" -lm 2>nul || (\n"
         "  gcc -O3 -Wall -Wextra -Werror -shared -static \"%~dp0src\\studio_runtime_cpu.c\" -o \"%~dp0studio_runtime_cpu.dll\" -lm\n"
         ")\n"

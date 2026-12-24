@@ -1,36 +1,4 @@
-# Dual License: Free Noncommercial Use + Paid Commercial License
-
-NOTE: This dual-license addendum was drafted by an AI assistant at the
-copyright holder's direction, and is not legal advice. Have a lawyer review
-the Commercial License terms before relying on them to sell licenses or
-enforce payment.
-
-This software is available under two licenses:
-
-1. **Noncommercial use is free**, under the unmodified PolyForm Noncommercial
-   License 1.0.0 reproduced in full below. This covers personal use,
-   research, education, hobby projects, and use by noncommercial
-   organizations, exactly as defined in that license's "Noncommercial
-   Purposes," "Personal Uses," and "Noncommercial Organizations" sections.
-
-2. **Commercial use requires a separate paid license.** Any use of this
-   software by, for, or on behalf of a business or other commercial entity,
-   or any use intended for or directed toward commercial advantage or
-   monetary compensation, is Commercial Use and is NOT covered by the
-   PolyForm Noncommercial License below. Commercial Use requires a separate,
-   paid Commercial License Agreement obtained directly from the copyright
-   holder (Jonathan David Wint) before that use begins.
-
-   To obtain a Commercial License, contact: **OperaJDW@gmail.com** or
-   **JonathanDavidWint@gmail.com**
-
-   Using this software, or any work derived from it, for Commercial Use
-   without first obtaining a paid Commercial License is not authorized under
-   either license and is a violation of these terms.
-
----
-
-## PolyForm Noncommercial License 1.0.0 (applies only to Noncommercial Use — see above)
+PolyForm Noncommercial License 1.0.0
 
 https://polyformproject.org/licenses/noncommercial/1.0.0
 
@@ -145,3 +113,19 @@ otherwise. Control can be direct or indirect.
 these terms.
 
 **Use** means anything you do with the software requiring one of your licenses.
+
+---
+
+## Dual-License Addendum (Commercial Licensing)
+
+NOTE: This dual-license addendum was drafted by an AI assistant at the
+copyright holder's direction, and is not legal advice. Have a lawyer review
+the Commercial License terms before relying on them to sell licenses or
+enforce payment.
+
+Required Notice: Copyright (c) Jonathan David Wint (`drogongod/lossless-ternary`, LosslessQuinaryStudio).
+
+- **Noncommercial Use (Free):** Permitted at no charge under the **PolyForm Noncommercial License 1.0.0** terms above (personal study, hobby projects, open academic/public research, charitable/nonprofit/educational use).
+- **Commercial Use (Paid License Required):** Any commercial use, commercial product integration, commercial API/hosting, or enterprise deployment requires a separate paid commercial license from the copyright holder.
+- **Commercial Licensing Inquiries:** Contact Jonathan David Wint at `OperaJDW@gmail.com` or `JonathanDavidWint@gmail.com` (GitHub: `https://github.com/drogongod`).
+

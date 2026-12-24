@@ -5,7 +5,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$DIR/native"
 
 if command -v gcc >/dev/null 2>&1; then
-  echo "[CPU] Compiling native_src/studio_runtime_cpu.c (-O3 -fopenmp, AVX2 runtime-dispatched, with fallback)..."
+  echo "[CPU] Compiling portable native_src/studio_runtime_cpu.c (-O3 -fopenmp; runtime AVX2+FMA CPUID dispatch)..."
   gcc -O3 -fopenmp -Wall -Wextra -Werror -shared -fPIC \
     "$DIR/native_src/studio_runtime_cpu.c" \
     -o "$DIR/native/libstudio_runtime_cpu.so" -lm 2>/dev/null || \
