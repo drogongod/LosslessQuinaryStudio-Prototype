@@ -417,11 +417,15 @@ def _unpack_packed_to_torch_fp32(
     if base == 3:
         # w_packed: (rows, D, k_pad // 4) uint8 -> 4 trits/byte (0->0, 1->+1, 2->-1)
         lut = torch.tensor([0, 1, -1, 0], dtype=torch.int16, device=dev)
+        # PyTorch advanced indexing only accepts long/int/byte/bool tensors, not int16,
+        # so the index expressions themselves (not p) must be cast to long. This only
+        # reproduces on CUDA tensors -- CPU indexing silently tolerates int16 -- which is
+        # why it slipped past the CPU-only synthetic test suite until a real GPU run caught it.
         p = w_packed.to(torch.int16)
-        c0 = lut[p & 0x3]
-        c1 = lut[(p >> 2) & 0x3]
-        c2 = lut[(p >> 4) & 0x3]
-        c3 = lut[(p >> 6) & 0x3]
+        c0 = lut[(p & 0x3).long()]
+        c1 = lut[((p >> 2) & 0x3).long()]
+        c2 = lut[((p >> 4) & 0x3).long()]
+        c3 = lut[((p >> 6) & 0x3).long()]
         digits_t = torch.stack((c0, c1, c2, c3), dim=-1).reshape(rows, digits, k_pad)
     else:
         # w_packed: (rows, D, k_pad // 2) uint8 -> 2 nibbles/byte (nib - 2, invalid >4 clamped to 0)
@@ -505,7 +509,12 @@ def _unpack_torch_matrix_radix(packed, scales, rows: int, cols: int, k_pad: int,
         lut = torch.tensor([0, 1, -1, 0], dtype=torch.int16, device=dev)
         p = packed.to(torch.int16)
         digits_t = torch.stack(
-            (lut[p & 0x3], lut[(p >> 2) & 0x3], lut[(p >> 4) & 0x3], lut[(p >> 6) & 0x3]),
+            (
+                lut[(p & 0x3).long()],
+                lut[((p >> 2) & 0x3).long()],
+                lut[((p >> 4) & 0x3).long()],
+                lut[((p >> 6) & 0x3).long()],
+            ),
             dim=-1,
         ).reshape(rows, digits, k_pad)
     else:
@@ -876,8 +885,178 @@ def build_studio_packed_linear_class():
     return StudioPackedLinear, GrowableDenseLinear
 
 
+_NON_TEXT_TOWER_TOKENS = (
+    "visual.",
+    "vision_tower.",
+    "vision_model.",
+    "audio_tower.",
+    "audio_model.",
+    "multi_modal_projector.",
+    "talker.",
+    "token2wav.",
+)
+
+
+def resolve_text_config(hf_cfg: Any) -> Any:
+    """Safely extract the text sub-config from plain OR composite multimodal/Omni HF configs."""
+    if hf_cfg is None:
+        return None
+    if hasattr(hf_cfg, "get_text_config") and callable(hf_cfg.get_text_config):
+        try:
+            tc = hf_cfg.get_text_config()
+            if tc is not None:
+                return tc
+        except Exception:
+            pass
+    thinker_cfg = getattr(hf_cfg, "thinker_config", None)
+    if thinker_cfg is not None:
+        if hasattr(thinker_cfg, "get_text_config") and callable(thinker_cfg.get_text_config):
+            try:
+                tc = thinker_cfg.get_text_config()
+                if tc is not None:
+                    return tc
+            except Exception:
+                pass
+        tc = getattr(thinker_cfg, "text_config", None)
+        return tc if tc is not None else thinker_cfg
+    tc = getattr(hf_cfg, "text_config", None)
+    return tc if tc is not None else hf_cfg
+
+
+def resolve_text_lm(model: Any) -> Tuple[Any, str]:
+    """Return `(text_lm_module, module_prefix)` for text generation and local/online learning.
+
+    Composite multimodal checkpoints like `Qwen2_5OmniForConditionalGeneration` load all
+    `thinker.*`/`talker.*`/`token2wav.*` weights on the root object, but do NOT implement
+    a bare root `forward(input_ids=...)` — text generation & learning MUST route through
+    `model.thinker`. Plain Causal LMs return `(model, "")`.
+    """
+    thinker = getattr(model, "thinker", None)
+    if thinker is not None:
+        return thinker, "thinker."
+    fwd = getattr(type(model), "forward", None)
+    if getattr(fwd, "__name__", "") == "_forward_unimplemented":
+        lm = getattr(model, "language_model", None)
+        if lm is not None:
+            return lm, "language_model."
+    return model, ""
+
+
+def safe_get_output_embeddings(lm: Any) -> Any:
+    """Safely retrieve output lm_head without crashing on NotImplementedError in composite wrappers."""
+    if hasattr(lm, "get_output_embeddings") and callable(lm.get_output_embeddings):
+        try:
+            emb = lm.get_output_embeddings()
+            if emb is not None:
+                return emb
+        except (NotImplementedError, AttributeError):
+            pass
+    head = getattr(lm, "lm_head", None)
+    if head is not None:
+        return head
+    sub_lm = getattr(lm, "language_model", None)
+    if sub_lm is not None and sub_lm is not lm:
+        return safe_get_output_embeddings(sub_lm)
+    return None
+
+
+def safe_get_input_embeddings(lm: Any) -> Any:
+    """Safely retrieve input token embeddings without crashing on NotImplementedError."""
+    if hasattr(lm, "get_input_embeddings") and callable(lm.get_input_embeddings):
+        try:
+            emb = lm.get_input_embeddings()
+            if emb is not None:
+                return emb
+        except (NotImplementedError, AttributeError):
+            pass
+    inner = getattr(lm, "model", None)
+    if inner is not None:
+        emb = getattr(inner, "embed_tokens", None)
+        if emb is not None:
+            return emb
+    sub_lm = getattr(lm, "language_model", None)
+    if sub_lm is not None and sub_lm is not lm:
+        return safe_get_input_embeddings(sub_lm)
+    return None
+
+
+def collect_text_growable_modules(model: Any) -> Dict[str, Any]:
+    """Collect growable linear layers inside the active text LM backbone (excluding vision/audio/talker towers)."""
+    text_lm, prefix = resolve_text_lm(model)
+    text_only: Dict[str, Any] = {}
+    all_text_lm: Dict[str, Any] = {}
+    for rel_name, mod in text_lm.named_modules():
+        if not (hasattr(mod, "add_lora_shard") and hasattr(mod, "w_packed")):
+            continue
+        full_name = f"{prefix}{rel_name}" if (prefix and rel_name) else (rel_name or prefix.rstrip("."))
+        all_text_lm[full_name] = mod
+        low = rel_name.lower()
+        if any(tok in low for tok in _NON_TEXT_TOWER_TOKENS):
+            continue
+        text_only[full_name] = mod
+    if text_only:
+        return text_only
+    if all_text_lm:
+        return all_text_lm
+    out: Dict[str, Any] = {}
+    for name, mod in model.named_modules():
+        if hasattr(mod, "add_lora_shard") and hasattr(mod, "w_packed"):
+            out[name] = mod
+    return out
+
+
+def _instantiate_model_from_config(hf_cfg: Any, torch_dtype: Any) -> Any:
+    """Resolve the model's declared HF architecture directly before touching AutoModel registries.
+
+    Avoids `AutoModelForCausalLM.from_config()` error-path full-registry walks that can be
+    poisoned by unrelated broken optional packages in a user's Python environment (e.g. xlstm).
+    """
+    import transformers
+
+    arch_names = list(getattr(hf_cfg, "architectures", None) or [])
+    candidates: List[str] = []
+    for arch in arch_names:
+        if arch not in candidates:
+            candidates.append(arch)
+        if arch.endswith("Model"):
+            stem = arch[: -len("Model")]
+            for suffix in ("ForConditionalGeneration", "ForCausalLM"):
+                c = f"{stem}{suffix}"
+                if c not in candidates:
+                    candidates.append(c)
+        else:
+            for suffix in ("ForConditionalGeneration", "ForCausalLM"):
+                if not arch.endswith(suffix):
+                    c = f"{arch}{suffix}"
+                    if c not in candidates:
+                        candidates.append(c)
+
+    for cand in candidates:
+        cls = getattr(transformers, cand, None)
+        if cls is None or not isinstance(cls, type):
+            continue
+        try:
+            if hasattr(cls, "_from_config"):
+                return cls._from_config(hf_cfg, torch_dtype=torch_dtype)
+        except TypeError:
+            try:
+                return cls._from_config(hf_cfg)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        try:
+            return cls(hf_cfg)
+        except Exception:
+            continue
+
+    from transformers import AutoModelForCausalLM
+
+    return AutoModelForCausalLM.from_config(hf_cfg, torch_dtype=torch_dtype)
+
+
 class StudioLiveModel:
-    """Live HuggingFace Causal LM loaded directly from .lqp/.lqs with dynamic parameter growth."""
+    """Live HuggingFace Causal LM (including multimodal/Omni) loaded directly from .lqp/.lqs with dynamic growth."""
 
     def __init__(
         self,
@@ -886,7 +1065,7 @@ class StudioLiveModel:
         context_len: int = 4096,
     ) -> None:
         import torch
-        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoConfig, AutoTokenizer
 
         self.pkg_root = Path(pkg_root).resolve()
         self.cfg = json.loads((self.pkg_root / "runtime_config.json").read_text(encoding="utf-8"))
@@ -926,43 +1105,21 @@ class StudioLiveModel:
             self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
 
         hf_cfg = AutoConfig.from_pretrained(str(self.model_files_dir), local_files_only=True)
-        if hasattr(hf_cfg, "text_config") and hf_cfg.text_config is not None:
-            hf_cfg = hf_cfg.text_config
+        self.hf_cfg = hf_cfg
+        self.text_cfg = resolve_text_config(hf_cfg)
 
         self.model = self._build_and_load_model(hf_cfg)
+        self.text_lm, self.text_lm_prefix = resolve_text_lm(self.model)
         self.packed_modules: Dict[str, Any] = self._collect_packed_modules()
         self._restore_saved_growth_shards()
 
     def _build_and_load_model(self, hf_cfg):
         import torch
-        import transformers
-        from transformers import AutoModelForCausalLM
 
         StudioPackedLinear, GrowableDenseLinear = build_studio_packed_linear_class()
 
-        # Resolve the config's own named architecture class directly when possible,
-        # instead of going through AutoModelForCausalLM.from_config()'s full lazy
-        # registry walk (_LazyAutoMapping.keys()/__iter__ eagerly imports every
-        # *other* registered model's config module too). One unrelated model
-        # integration with a broken/missing optional dependency (seen on a real
-        # machine: an incomplete xLSTM install missing `mlstm_kernels`) then makes
-        # loading fail for every model, Qwen included, even though nothing about
-        # loading Qwen itself needed that import.
-        model_cls = None
-        for arch_name in getattr(hf_cfg, "architectures", None) or []:
-            base_name = arch_name[:-5] if arch_name.endswith("Model") else arch_name
-            for candidate in (arch_name, f"{base_name}ForConditionalGeneration", f"{base_name}ForCausalLM"):
-                model_cls = getattr(transformers, candidate, None)
-                if model_cls is not None:
-                    break
-            if model_cls is not None:
-                break
-
         with torch.device("meta"):
-            if model_cls is not None:
-                model = model_cls._from_config(hf_cfg, torch_dtype=torch.bfloat16)
-            else:
-                model = AutoModelForCausalLM.from_config(hf_cfg, torch_dtype=torch.bfloat16)
+            model = _instantiate_model_from_config(hf_cfg, torch_dtype=torch.bfloat16)
 
         # Determine hybrid GPU budget (keep ~65% of free VRAM for packed weights + KV cache + growth headroom)
         gpu_budget_bytes = 0
@@ -1069,24 +1226,20 @@ class StudioLiveModel:
                 parent._buffers[attr] = tensor
             raw_count += 1
 
-        # Tie lm_head weights explicitly if lm_head remained on meta (Qwen2.5-3B / Gemma).
-        # Composite multimodal models (e.g. Qwen2.5-Omni's thinker/talker/token2wav
-        # wrapper) have no single top-level embedding table and raise
-        # NotImplementedError here by design -- their real tying already happened
-        # inside the submodule copied above via its own thinker.*-prefixed tensors,
-        # so skipping this defensive fixup for them is correct, not a loss of coverage.
-        try:
-            out_emb = model.get_output_embeddings()
-            in_emb = model.get_input_embeddings()
-        except NotImplementedError:
-            out_emb = in_emb = None
+        # Tie lm_head weights explicitly on the active text LM (safe for composite Omni/multimodal models)
+        text_lm, _ = resolve_text_lm(model)
+        text_cfg = resolve_text_config(hf_cfg)
+        out_emb = safe_get_output_embeddings(text_lm)
+        in_emb = safe_get_input_embeddings(text_lm)
         if out_emb is not None and in_emb is not None and hasattr(out_emb, "weight") and out_emb.weight.is_meta:
             out_emb.weight = in_emb.weight
-        if getattr(hf_cfg, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
-            try:
-                model.tie_weights()
-            except Exception:
-                pass
+        if getattr(text_cfg, "tie_word_embeddings", False) or getattr(hf_cfg, "tie_word_embeddings", False):
+            for cand_m in (text_lm, model):
+                if hasattr(cand_m, "tie_weights"):
+                    try:
+                        cand_m.tie_weights()
+                    except Exception:
+                        pass
 
         # If this is a 100% Bit-Exact Lossless (.lqs) seed (packed_count == 0), wrap transformer
         # Linear layers in GrowableDenseLinear so parameter growth & Lucy local learning work identically!
@@ -1094,26 +1247,34 @@ class StudioLiveModel:
             linear_targets = [
                 (lname, mod)
                 for lname, mod in model.named_modules()
-                if isinstance(mod, torch.nn.Linear) and lname != "lm_head" and not mod.weight.is_meta
+                if isinstance(mod, torch.nn.Linear) and not lname.endswith("lm_head") and not mod.weight.is_meta
             ]
             for lname, lin_mod in linear_targets:
                 _set_submodule(model, lname, GrowableDenseLinear(lin_mod))
 
-        # Recompute rotary embedding inv_freq accurately (never zero-fill RoPE buffers!)
-        # Use get_text_config() for the hidden_size/num_attention_heads fallback: on a
-        # composite multimodal config (e.g. Qwen2.5-Omni) those live under a nested
-        # text sub-config, not as flat top-level attributes on hf_cfg itself.
-        text_cfg = hf_cfg.get_text_config() if hasattr(hf_cfg, "get_text_config") else hf_cfg
+        # Recompute rotary embedding inv_freq accurately using text sub-config (never zero-fill RoPE buffers!)
+        default_hidden = int(getattr(text_cfg, "hidden_size", 2048) or 2048)
+        default_heads = max(1, int(getattr(text_cfg, "num_attention_heads", 16) or 16))
+        default_head_dim = int(getattr(text_cfg, "head_dim", None) or (default_hidden // default_heads))
+        default_theta = float(getattr(text_cfg, "rope_theta", 10000.0) or 10000.0)
         for mod in model.modules():
             inv_f = getattr(mod, "inv_freq", None)
             if isinstance(inv_f, torch.Tensor) and inv_f.is_meta:
+                mod_cfg = getattr(mod, "config", None)
+                m_hidden = int(getattr(mod_cfg, "hidden_size", default_hidden) or default_hidden)
+                m_heads = max(1, int(getattr(mod_cfg, "num_attention_heads", default_heads) or default_heads))
                 dim = (
                     getattr(mod, "dim", None)
-                    or getattr(hf_cfg, "head_dim", None)
-                    or getattr(text_cfg, "head_dim", None)
-                    or (int(getattr(text_cfg, "hidden_size", 0) or 0) // max(1, int(getattr(text_cfg, "num_attention_heads", 0) or 1)))
+                    or getattr(mod_cfg, "head_dim", None)
+                    or (int(inv_f.shape[0]) * 2 if inv_f.ndim == 1 and inv_f.shape[0] > 0 else None)
+                    or (m_hidden // m_heads)
+                    or default_head_dim
                 )
-                base_theta = float(getattr(mod, "base", None) or getattr(hf_cfg, "rope_theta", None) or getattr(text_cfg, "rope_theta", 10000.0))
+                base_theta = float(
+                    getattr(mod, "base", None)
+                    or getattr(mod_cfg, "rope_theta", None)
+                    or default_theta
+                )
                 inv_freq = 1.0 / (
                     base_theta ** (torch.arange(0, int(dim), 2, dtype=torch.float32, device=self.primary_device) / float(dim))
                 )
@@ -1135,11 +1296,7 @@ class StudioLiveModel:
         return model
 
     def _collect_packed_modules(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {}
-        for name, mod in self.model.named_modules():
-            if hasattr(mod, "add_lora_shard") and hasattr(mod, "w_packed"):
-                out[name] = mod
-        return out
+        return collect_text_growable_modules(self.model)
 
     def _select_target_modules(self, layers_spec: str) -> Dict[str, Any]:
         spec = layers_spec.lower().strip()
@@ -1386,21 +1543,19 @@ class StudioLiveModel:
             auto_grew = self.grow_parameters(kind="lora_shard", rank=8, layers="top4", name="lucy_local")
             params, active_ids = self._active_trainable_params()
 
+        in_emb = safe_get_input_embeddings(self.text_lm)
+        inp_dev = in_emb.weight.device if (in_emb is not None and hasattr(in_emb, "weight")) else self.primary_device
+
         full_text = f"User: {prompt_text}\nAssistant: {target_text}"
         prefix_text = f"User: {prompt_text}\nAssistant:"
-        full_ids = self.tokenizer(full_text, return_tensors="pt").input_ids.to(self.primary_device)
+        full_ids = self.tokenizer(full_text, return_tensors="pt").input_ids.to(inp_dev)
         prefix_len = self.tokenizer(prefix_text, return_tensors="pt").input_ids.shape[1]
         if full_ids.shape[1] <= prefix_len:
             return {"status": "SKIPPED", "mode": "local_plasticity", "reason": "target_empty"}
 
-        # Identify the top-most active grown modules that match model hidden dimension for local residual alignment.
-        # Composite multimodal models (no single top-level embedding table) raise
-        # NotImplementedError here; degrade to "no targets found" rather than crash.
-        try:
-            lm_head = self.model.get_output_embeddings()
-        except NotImplementedError:
-            lm_head = None
-        hidden_dim = int(lm_head.weight.shape[1]) if lm_head is not None else 0
+        # Identify the top-most active grown modules that match model hidden dimension for local residual alignment
+        lm_head = safe_get_output_embeddings(self.text_lm)
+        hidden_dim = int(lm_head.weight.shape[1]) if (lm_head is not None and hasattr(lm_head, "weight")) else 0
         local_targets = []
         for lname, mod in self.packed_modules.items():
             if mod.out_features == hidden_dim:
@@ -1429,11 +1584,13 @@ class StudioLiveModel:
         for idx, (_lname, mod, _blk) in enumerate(local_targets):
             hooks.append(mod.register_forward_hook(_make_hook(idx)))
 
+        attn_mask = torch.ones_like(full_ids)
+
         def _eval_target_nll() -> Tuple[float, Any]:
             with torch.no_grad():
-                out = self.model(input_ids=full_ids, use_cache=False)
+                out = self.text_lm(input_ids=full_ids, attention_mask=attn_mask, use_cache=False)
                 logits = out.logits[:, :-1, :].float()
-                targets = full_ids[:, 1:]
+                targets = full_ids[:, 1:].to(logits.device)
                 t_start = max(0, prefix_len - 1)
                 loss = F.cross_entropy(
                     logits[:, t_start:, :].reshape(-1, logits.shape[-1]),
@@ -1447,7 +1604,7 @@ class StudioLiveModel:
             loss_before, logits = _eval_target_nll()
             loss_after = loss_before
             t_start = max(0, prefix_len - 1)
-            targets = full_ids[:, 1:]
+            targets = full_ids[:, 1:].to(logits.device)
 
             for _ in range(max(1, steps)):
                 with torch.no_grad():
@@ -1460,7 +1617,8 @@ class StudioLiveModel:
                     )
                     # Local residual in hidden space: e_hidden = -(probs - y_onehot) @ W_lm_head
                     if lm_head is not None and hasattr(lm_head, "weight"):
-                        e_hidden = -torch.matmul(probs.to(lm_head.weight.dtype), lm_head.weight).float()  # (1, T_tgt, H)
+                        w_head = lm_head.weight
+                        e_hidden = -torch.matmul(probs.to(device=w_head.device, dtype=w_head.dtype), w_head).float()
                     else:
                         break
 
@@ -1538,9 +1696,13 @@ class StudioLiveModel:
             auto_grew = self.grow_parameters(kind="lora_shard", rank=8, layers="mlp", name="auto_learn")
             params, active_ids = self._active_trainable_params()
 
+        in_emb = safe_get_input_embeddings(self.text_lm)
+        inp_dev = in_emb.weight.device if (in_emb is not None and hasattr(in_emb, "weight")) else self.primary_device
+
         full_text = f"User: {prompt_text}\nAssistant: {target_text}"
         prefix_text = f"User: {prompt_text}\nAssistant:"
-        full_ids = self.tokenizer(full_text, return_tensors="pt").input_ids.to(self.primary_device)
+        full_ids = self.tokenizer(full_text, return_tensors="pt").input_ids.to(inp_dev)
+        attn_mask = torch.ones_like(full_ids)
         prefix_len = self.tokenizer(prefix_text, return_tensors="pt").input_ids.shape[1]
         labels = full_ids.clone()
         labels[:, : min(prefix_len, full_ids.shape[1] - 1)] = -100
@@ -1551,11 +1713,11 @@ class StudioLiveModel:
 
         loss_first = None
         loss_last = None
-        self.model.train()
+        self.text_lm.train()
         try:
             for _ in range(max(1, steps)):
                 opt.zero_grad(set_to_none=True)
-                out = self.model(input_ids=full_ids, labels=labels, use_cache=False)
+                out = self.text_lm(input_ids=full_ids, attention_mask=attn_mask, labels=labels, use_cache=False)
                 loss = out.loss
                 lv = float(loss.detach().item())
                 if not math.isfinite(lv):
@@ -1575,10 +1737,10 @@ class StudioLiveModel:
                         for blk in mod.growth_blocks:
                             if blk.shard_id == sid and lname in state:
                                 blk.load_state_dict(state[lname])
-            self.model.eval()
+            self.text_lm.eval()
             return {"status": "ROLLED_BACK", "error": str(exc)}
         finally:
-            self.model.eval()
+            self.text_lm.eval()
 
         for sid in active_ids:
             sz = self._save_torch_shard(sid)
@@ -1633,34 +1795,56 @@ class StudioLiveModel:
             lines.append("Assistant:")
             prompt_text = "\n".join(lines)
 
+        in_emb = safe_get_input_embeddings(self.text_lm)
+        inp_dev = in_emb.weight.device if (in_emb is not None and hasattr(in_emb, "weight")) else self.primary_device
+
         enc = self.tokenizer(prompt_text, return_tensors="pt")
-        input_ids = enc.input_ids.to(self.primary_device)
+        input_ids = enc.input_ids.to(inp_dev)
         if input_ids.shape[1] > self.context_len:
             input_ids = input_ids[:, -self.context_len :]
 
-        eos_id = self.tokenizer.eos_token_id
+        eos_ids = set()
+        raw_eos = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(raw_eos, (list, tuple, set)):
+            eos_ids.update(int(x) for x in raw_eos if x is not None)
+        elif raw_eos is not None:
+            eos_ids.add(int(raw_eos))
+        for tok_str in ("<|im_end|>", "<|endoftext|>", "<eos>"):
+            try:
+                tid = self.tokenizer.convert_tokens_to_ids(tok_str)
+                if isinstance(tid, int) and tid >= 0:
+                    eos_ids.add(tid)
+            except Exception:
+                pass
+
         generated: List[int] = []
         t0 = time.perf_counter()
 
-        # Unified outer torch.inference_mode() (strictly respects Claude's CUDA Graph safety rule!)
+        # Unified outer torch.inference_mode() routed through self.text_lm (safe for Omni/multimodal & CUDA Graphs!)
         with torch.inference_mode():
-            out = self.model(input_ids=input_ids, use_cache=True)
+            attn_mask = torch.ones_like(input_ids)
+            out = self.text_lm(input_ids=input_ids, attention_mask=attn_mask, use_cache=True)
             past_key_values = out.past_key_values
-            next_tok = torch.argmax(out.logits[:, -1, :], dim=-1, keepdim=True)
+            next_tok = torch.argmax(out.logits[:, -1, :], dim=-1, keepdim=True).to(inp_dev)
             tok_id = int(next_tok.item())
             t_decode_start = time.perf_counter()
 
             for _ in range(max_new_tokens):
-                if eos_id is not None and tok_id == eos_id:
+                if tok_id in eos_ids:
                     break
                 generated.append(tok_id)
-                out = self.model(
+                attn_mask = torch.cat(
+                    [attn_mask, torch.ones((attn_mask.shape[0], 1), dtype=attn_mask.dtype, device=inp_dev)],
+                    dim=1,
+                )
+                out = self.text_lm(
                     input_ids=next_tok,
+                    attention_mask=attn_mask,
                     past_key_values=past_key_values,
                     use_cache=True,
                 )
                 past_key_values = out.past_key_values
-                next_tok = torch.argmax(out.logits[:, -1, :], dim=-1, keepdim=True)
+                next_tok = torch.argmax(out.logits[:, -1, :], dim=-1, keepdim=True).to(inp_dev)
                 tok_id = int(next_tok.item())
 
         t_end = time.perf_counter()

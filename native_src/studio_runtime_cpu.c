@@ -1,27 +1,19 @@
 /*
- * studio_runtime_cpu.c — AVX2+FMA / Portable Branch-Free Base-3 & Base-5 Packed G=128 CPU Runtime
- * License: PolyForm Noncommercial License 1.0.0
+ * studio_runtime_cpu.c — Runtime-Dispatched AVX2+FMA / Portable Branch-Free Base-3 & Base-5 Packed G=128 CPU Runtime
+ * License: PolyForm Noncommercial License 1.0.0 (dual-licensed; see LICENSE)
  *
- * Compiles cleanly with zero warnings on:
+ * Compiles cleanly with zero warnings WITHOUT -mavx2/-mfma on the compiler command line:
  *   Linux:   gcc -O3 -fopenmp -Wall -Wextra -Werror -shared -fPIC studio_runtime_cpu.c -o libstudio_runtime_cpu.so -lm
- *   Windows: gcc -O3 -fopenmp -Wall -Wextra -Werror -shared studio_runtime_cpu.c -o studio_runtime_cpu.dll -lm
- *   (Also builds cleanly without -fopenmp for single-threaded toolchains.)
+ *   Windows: gcc -O3 -fopenmp -Wall -Wextra -Werror -shared -static studio_runtime_cpu.c -o studio_runtime_cpu.dll -lm
+ *   (Also builds cleanly without -fopenmp for single-threaded / ARM toolchains.)
  *
- * No -mavx2/-mfma compile flag needed or wanted: the AVX2+FMA kernels below are
- * compiled in unconditionally via GCC/Clang function-target attributes
- * (__attribute__((target("avx2,fma")))), so the *same* binary runs correctly
- * everywhere. Which path actually executes is chosen once at runtime via
- * __builtin_cpu_supports(), not baked in at compile time -- a binary built on
- * a modern dev machine with -mavx2 globally would otherwise SIGILL on any
- * customer CPU without AVX2/FMA, since that flag changes the baseline
- * instruction set the compiler is allowed to emit anywhere in the file, not
- * just in a guarded fallback branch.
- *
- * Optimizations (zero wire-format changes, bit-exact oracle match):
- *   - 8-wide AVX2+FMA SIMD unpack & dot product, runtime-dispatched via
- *     __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")
- *   - Branch-free 4-way unrolled LUT fallback for non-AVX2 hosts (and for AVX2
- *     hosts on the exact-tail path, which isn't vectorized)
+ * Safety & Optimizations (zero wire-format changes, bit-exact oracle match):
+ *   - Function-multiversioned 8-wide AVX2+FMA SIMD dot product (__attribute__((target("avx2,fma"))))
+ *     compiled unconditionally on x86/x86_64 GCC/Clang with ZERO -mavx2/-mfma flags required.
+ *   - Runtime CPUID check (__builtin_cpu_init + __builtin_cpu_supports("avx2") && "fma") cached once
+ *     before the OpenMP loop -> one single portable binary that runs fast on AVX2 CPUs and NEVER
+ *     SIGILL-crashes on older non-AVX2 CPUs or VMs!
+ *   - Branch-free 4-way unrolled LUT fallback for non-AVX2 hosts / ARM / MSVC
  *   - Fast path for full G=128 groups + exact tail path for arbitrary K
  *   - Optional OpenMP row parallelism across CPU cores (#ifdef _OPENMP)
  *   - Strict invalid-nibble clamping (nibbles > 4 -> 0.0f) matching CUDA kernel 100%
@@ -37,7 +29,14 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && \
+    (defined(__GNUC__) || defined(__clang__))
+#define STUDIO_HAVE_X86_FMV 1
 #include <immintrin.h>
+#else
+#define STUDIO_HAVE_X86_FMV 0
+#endif
 
 #ifdef _WIN32
 #define STUDIO_EXPORT __declspec(dllexport)
@@ -45,17 +44,16 @@
 #define STUDIO_EXPORT __attribute__((visibility("default")))
 #endif
 
-/* Runtime AVX2/FMA detection, cached after the first call. Never assume the
- * build machine's instruction set is the same as the machine that runs this
- * DLL/.so -- that's exactly the gap that lets a packaged model work on the
- * dev box and crash (SIGILL) on a customer's. */
+#if STUDIO_HAVE_X86_FMV
 static int cpu_has_avx2_fma(void) {
     static int cached = -1;
-    if (cached < 0) {
+    int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (val < 0) {
         __builtin_cpu_init();
-        cached = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+        val = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+        __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
     }
-    return cached;
+    return val;
 }
 
 __attribute__((target("avx2,fma")))
@@ -75,7 +73,7 @@ static inline __m256 fmadd256_ps(__m256 a, __m256 b, __m256 c) {
 
 /* Unpack 16 trits (4 bytes -> 2 x 8-wide float vectors in {-1, 0, +1}) and accumulate dot with xg[0..15] */
 __attribute__((target("avx2,fma")))
-static inline float dot_b3_group128_avx2(const uint8_t * restrict pg, const float * restrict xg) {
+static float dot_b3_group128_avx2(const uint8_t * restrict pg, const float * restrict xg) {
     const __m256i shifts_even = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
     const __m256i mask3 = _mm256_set1_epi32(3);
     const __m256i one = _mm256_set1_epi32(1);
@@ -106,7 +104,7 @@ static inline float dot_b3_group128_avx2(const uint8_t * restrict pg, const floa
 
 /* Unpack 16 Base-5 digits (8 bytes -> 2 x 8-wide float vectors in {-2,-1,0,+1,+2}) and accumulate dot with xg[0..15] */
 __attribute__((target("avx2,fma")))
-static inline float dot_b5_group128_avx2(const uint8_t * restrict pg, const float * restrict xg) {
+static float dot_b5_group128_avx2(const uint8_t * restrict pg, const float * restrict xg) {
     const __m256i shifts = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
     const __m256i mask15 = _mm256_set1_epi32(15);
     const __m256i two_i = _mm256_set1_epi32(2);
@@ -138,9 +136,18 @@ static inline float dot_b5_group128_avx2(const uint8_t * restrict pg, const floa
     }
     return hsum256_ps(_mm256_add_ps(acc0, acc1));
 }
+#else
+static int cpu_has_avx2_fma(void) {
+    return 0;
+}
+#endif
 
 STUDIO_EXPORT int studio_cpu_abi_version(void) {
     return 100;
+}
+
+STUDIO_EXPORT int studio_cpu_has_avx2_fma(void) {
+    return cpu_has_avx2_fma();
 }
 
 STUDIO_EXPORT int studio_cpu_matvec_b3_g128(
@@ -159,6 +166,7 @@ STUDIO_EXPORT int studio_cpu_matvec_b3_g128(
     const int gpr = (K + G - 1) / G;
     const int k_pad = gpr * G;
     const int plane_row_bytes = k_pad >> 2;
+    const int use_avx2 = cpu_has_avx2_fma();
     static const float b3_f32[4] = { 0.0f, 1.0f, -1.0f, 0.0f };
 
     #ifdef _OPENMP
@@ -186,9 +194,12 @@ STUDIO_EXPORT int studio_cpu_matvec_b3_g128(
                 if (full_group) {
                     const uint8_t *pg = p + (size_t)(g << 5); /* 32 bytes = 128 trits */
                     const float *xg = x + c0;
-                    if (cpu_has_avx2_fma()) {
+#if STUDIO_HAVE_X86_FMV
+                    if (use_avx2) {
                         plane_sum = (double)dot_b3_group128_avx2(pg, xg);
-                    } else {
+                    } else
+#endif
+                    {
                         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                         for (int b = 0; b < 32; ++b) {
                             const uint8_t bv = pg[b];
@@ -215,6 +226,7 @@ STUDIO_EXPORT int studio_cpu_matvec_b3_g128(
         }
         y[r] = (float)row_sum;
     }
+    (void)use_avx2;
     return 0;
 }
 
@@ -234,6 +246,7 @@ STUDIO_EXPORT int studio_cpu_matvec_b5_g128(
     const int gpr = (K + G - 1) / G;
     const int k_pad = gpr * G;
     const int plane_row_bytes = k_pad >> 1;
+    const int use_avx2 = cpu_has_avx2_fma();
     /* Branch-free nibble LUT: nibbles 0..4 map to {-2,-1,0,+1,+2}, invalid nibbles -> 0 */
     static const float b5_f32[16] = {
         -2.0f, -1.0f, 0.0f, 1.0f, 2.0f,
@@ -265,9 +278,12 @@ STUDIO_EXPORT int studio_cpu_matvec_b5_g128(
                 if (full_group) {
                     const uint8_t *pg = p + (size_t)(g << 6); /* 64 bytes = 128 nibbles */
                     const float *xg = x + c0;
-                    if (cpu_has_avx2_fma()) {
+#if STUDIO_HAVE_X86_FMV
+                    if (use_avx2) {
                         plane_sum = (double)dot_b5_group128_avx2(pg, xg);
-                    } else {
+                    } else
+#endif
+                    {
                         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                         for (int b = 0; b < 64; b += 2) {
                             const uint8_t bv0 = pg[b];
@@ -295,5 +311,6 @@ STUDIO_EXPORT int studio_cpu_matvec_b5_g128(
         }
         y[r] = (float)row_sum;
     }
+    (void)use_avx2;
     return 0;
 }

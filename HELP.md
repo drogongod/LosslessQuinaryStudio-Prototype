@@ -41,22 +41,27 @@ License: PolyForm Noncommercial License 1.0.0 (see `LICENSE`).
   ```bash
   python studio_gui.py --smoke-test
   ```
-- **Run full 8-stage verification test suite** (streaming <=1 GB RSS, lossless exact, monotonic packed L2, C DLL oracle, on-disk `.lqp` matvec oracle, parameter growth + Lucy local learning + frozen seal + `skip_idx` continual memory rollback):
+- **Run full 9-stage verification test suite** (streaming <=1 GB RSS, lossless exact, monotonic packed L2, C DLL oracle, Base-5/Base-3 `--verify-seed`, parameter growth + Lucy local learning + frozen seal + radix consolidation + cross-restart session continuity + GPU proof harness CLI):
   ```bash
   python tests/test_studio_prototype.py
+  ```
+- **Run real RTX 4090 end-to-end Seed → Grow → Local-Learn → Pack → Restart proof (Base-5 & Base-3):**
+  ```bash
+  python tests/bench_seed_grow_learn_gpu.py --model "D:\models\Qwen2.5-3B-Instruct" --out "D:\work\seed_proof" --bases 5 3
   ```
 - **Inspect, verify, or chat with an exported model package:**
   ```bash
   python <package_dir>/launch_model.py --info
-  python <package_dir>/launch_model.py --self-test
-  python <package_dir>/launch_model.py --verify-archive
+  python <package_dir>/launch_model.py --verify-seed
   python <package_dir>/launch_model.py --device hybrid --context-len 4096
   python <package_dir>/launch_model.py --device hybrid --lucy-dir /path/to/lucy_r22
   ```
 - **Live Chat Slash Commands (inside `launch_model.py`):**
+  - **Automatic Continuity:** Every conversation turn is saved atomically to `memory/session_history.json` and restored automatically on next launch (pass `--fresh-session` or `/reset` to clear turns without erasing taught facts or grown parameters).
   - `/grow [rank=8] [layers=mlp|attn|all|top4] [kind=lora|neurons] [neurons=32] [name=exp1]` — Dynamically grow brand-new trainable parameters onto the frozen Base-3/Base-5 core (`0.00e+00` perturbation at birth!).
   - `/freeze` — Seal active growth shard(s) with a SHA-256 hash so future learning stacks new shards without forgetting.
-  - `/shards` — Inspect base parameters, grown parameters, active/frozen shards, and reclaimed Base-5 headroom.
+  - `/pack-shards [base=5|3] [digits=2]` — Compress frozen FP32 growth shards natively into compact Base-5 (4-bit) or Base-3 (2-bit) packed shards (`.lqg.pt`) so growth stays compact across restarts.
+  - `/shards` & `/seed` — Inspect base vs grown parameters, reclaimed headroom, and Base-5/Base-3 seed SHA-256 integrity.
   - `/learn-local <prompt> => <target>` — **Lucy-style backprop-free local plasticity** update strictly on active grown parameters (zero global backward graph over frozen base layers, with atomic rollback if loss increases).
   - `/learn <prompt> => <target>` — Optional AdamW gradient update strictly on unfrozen grown parameters.
   - `/teach <key> = <value>`, `/update <key> = <value>`, `/recall <query>`, `/forget <key>`, `/memory` — Persistent continual-learning memory (`memory/continual_memory.json`) with Lucy-R22's transactional `skip_idx` rollback guard.
@@ -72,7 +77,7 @@ License: PolyForm Noncommercial License 1.0.0 (see `LICENSE`).
   ```bat
   gcc -O3 -fopenmp -Wall -Wextra -Werror -shared -static native_src\studio_runtime_cpu.c -o native\studio_runtime_cpu.dll -lm
   ```
-  (with automatic fallback to plain `-O3 -static` if `-fopenmp` isn't supported). The resulting DLL is fully standalone and loads on Windows machines with no MinGW installation. Note there is deliberately no `-mavx2`/`-mfma` on this command line — the AVX2+FMA kernels inside `studio_runtime_cpu.c` are compiled in unconditionally via function `target` attributes and dispatched at runtime via `__builtin_cpu_supports()`, so the same binary is safe on both AVX2 and non-AVX2 host CPUs. Don't add `-mavx2`/`-mfma` back to this command manually — that raises the baseline instruction set for the *whole file*, not just the fast-path functions, and reintroduces a crash-on-older-CPUs risk.
+  (with automatic fallback to `-O3 -static`, and **zero `-mavx2`/`-mfma` flags** — `studio_runtime_cpu.c` dispatches AVX2+FMA at runtime via CPUID so one standalone DLL runs fast on AVX2 CPUs and never `SIGILL`-crashes on older non-AVX2 CPUs or VMs).
 
 ### PyTorch CUDA Graph `Inplace update to inference tensor outside InferenceMode`
 - If you integrate `torch.cuda.CUDAGraph` into a custom decode loop, keep **both** graph capture and every subsequent static-buffer `copy_()` + `graph.replay()` inside the same `with torch.inference_mode():` context. Generated `launch_model.py` and `runtime/runtime_loader.py` wrap all chat generation inside a single outer `with torch.inference_mode():`.

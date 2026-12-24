@@ -200,41 +200,109 @@ def run_one_base(
     }
 
 
+def _parse_bases_arg(raw_items: list[str]) -> list[int]:
+    bases: list[int] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            val = int(part)
+            if val not in (3, 5):
+                raise ValueError(f"Invalid radix base {val!r}; expected 3 or 5.")
+            if val not in bases:
+                bases.append(val)
+    return bases or [5, 3]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="End-to-end Base-5/Base-3 Seed + Grow + Lucy Local-Learn GPU Proof")
     ap.add_argument("--model", required=True, help="Read-only HuggingFace model directory (.safetensors + config + tokenizer)")
-    ap.add_argument("--out", required=True, help="Separate output directory for packaged seeds and JSON receipt")
-    ap.add_argument("--bases", type=int, nargs="+", default=[5, 3], choices=[3, 5], help="Radix bases to prove (default: 5 3)")
+    ap.add_argument(
+        "--out",
+        default=str(STUDIO_ROOT / "seed_proof_out"),
+        help="Separate output directory for packaged seeds and JSON receipt (default: <studio>/seed_proof_out)",
+    )
+    ap.add_argument(
+        "--bases",
+        nargs="+",
+        default=["5", "3"],
+        help="Radix bases to prove: accepts '5 3' or '5,3' (default: 5 3)",
+    )
     ap.add_argument("--device", choices=["ram", "vram", "hybrid"], default="hybrid")
     ap.add_argument("--rank", type=int, default=8)
     ap.add_argument("--layers", type=str, default="top4")
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--lr", type=float, default=0.05)
     ap.add_argument("--max-new-tokens", type=int, default=48)
+    ap.add_argument(
+        "--_single-base",
+        type=int,
+        default=None,
+        choices=[3, 5],
+        help=argparse.SUPPRESS,  # internal: used by the per-base subprocess re-exec below
+    )
     args = ap.parse_args()
 
+    bases = _parse_bases_arg(args.bases)
     model_path = Path(args.model).resolve()
     out_root = Path(args.out).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
-    results = []
-    for base in args.bases:
-        results.append(
-            run_one_base(
-                model_path=model_path,
-                out_root=out_root,
-                base=base,
-                device=args.device,
-                rank=args.rank,
-                layers=args.layers,
-                steps=args.steps,
-                lr=args.lr,
-                max_new_tokens=args.max_new_tokens,
-            )
+    if args._single_base is not None:
+        # Running inside a per-base child process (see dispatch below): do exactly
+        # one base and print its result as a JSON line the parent can parse.
+        result = run_one_base(
+            model_path=model_path,
+            out_root=out_root,
+            base=args._single_base,
+            device=args.device,
+            rank=args.rank,
+            layers=args.layers,
+            steps=args.steps,
+            lr=args.lr,
+            max_new_tokens=args.max_new_tokens,
         )
+        print("SINGLE_BASE_RESULT_JSON:" + json.dumps(result))
+        return 0
+
+    # Each base packages a full model from scratch under a strict RAM hard cap
+    # (low_ram_codec's <=1GB streaming guarantee). Running multiple bases back
+    # to back in ONE process accumulates PyTorch/CPython allocator pools and
+    # already-imported library memory that gc.collect()/empty_cache() cannot
+    # return to the OS, so a later base's genuinely-fresh RSS baseline would
+    # look artificially inflated by an earlier base's leftovers. Re-exec this
+    # same script once per base in its own child process instead, matching how
+    # a real user actually invokes a single conversion (never twice in one
+    # long-lived interpreter).
+    results = []
+    for base in bases:
+        child_argv = [
+            sys.executable, "-I", str(Path(__file__).resolve()),
+            "--model", str(model_path),
+            "--out", str(out_root),
+            "--device", args.device,
+            "--rank", str(args.rank),
+            "--layers", args.layers,
+            "--steps", str(args.steps),
+            "--lr", str(args.lr),
+            "--max-new-tokens", str(args.max_new_tokens),
+            "--_single-base", str(base),
+        ]
+        proc = subprocess.run(child_argv, capture_output=True, text=True, check=False)
+        print(proc.stdout)
+        if proc.stderr:
+            print(proc.stderr, file=sys.stderr)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Base-{base} child process failed with exit code {proc.returncode}")
+        marker = "SINGLE_BASE_RESULT_JSON:"
+        line = next((ln for ln in proc.stdout.splitlines() if ln.startswith(marker)), None)
+        if line is None:
+            raise RuntimeError(f"Base-{base} child process produced no result JSON")
+        results.append(json.loads(line[len(marker):]))
 
     receipt = {
-        "schema_version": "2.3.6",
+        "schema_version": "2.3.8",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "source_model": str(model_path),
         "device": args.device,

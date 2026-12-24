@@ -653,11 +653,79 @@ def run_all_tests() -> int:
         assert 'target("avx2,fma")' in cpu_c_txt and "__builtin_cpu_supports" in cpu_c_txt, "Missing runtime CPUID FMV!"
         lic_txt = (pkg_dir / "LICENSE").read_text(encoding="utf-8")
         assert "Dual-License Addendum" in lic_txt and "Commercial" in lic_txt, "Missing dual-license addendum in LICENSE!"
+        assert "JonathanDavidWint@gmail.com" in lic_txt and "OperaJDW@gmail.com" in lic_txt, "Missing contact email in LICENSE!"
+        assert "not legal advice" in lic_txt.lower(), "Missing AI-drafted disclaimer in LICENSE!"
+
+        # 10h. Composite / Omni multimodal routing regression tests (Claude RTX 4090 Qwen2.5-Omni-3B findings)
+        from engine.runtime_loader import (
+            collect_text_growable_modules,
+            resolve_text_config,
+            resolve_text_lm,
+            safe_get_input_embeddings,
+            safe_get_output_embeddings,
+        )
+        from tests.bench_seed_grow_learn_gpu import _parse_bases_arg
+
+        class _FakeTextCfg:
+            hidden_size = 2048
+            num_attention_heads = 16
+            rope_theta = 1000000.0
+
+        class _FakeOmniCfg:
+            def get_text_config(self):
+                return _FakeTextCfg()
+
+        class _FakePacked:
+            w_packed = True
+            def add_lora_shard(self, *a, **k):
+                return 0
+
+        class _FakeThinker:
+            lm_head = object()
+            def get_output_embeddings(self):
+                return self.lm_head
+            def get_input_embeddings(self):
+                return "embed_ok"
+            def named_modules(self):
+                return [
+                    ("visual.blocks.0.attn.proj", _FakePacked()),
+                    ("audio_tower.layers.0.fc1", _FakePacked()),
+                    ("model.layers.0.mlp.down_proj", _FakePacked()),
+                    ("model.layers.35.mlp.down_proj", _FakePacked()),
+                ]
+
+        class _FakeOmniRoot:
+            def __init__(self):
+                self.thinker = _FakeThinker()
+            def get_input_embeddings(self):
+                raise NotImplementedError("get_input_embeddings not auto-handled")
+            def get_output_embeddings(self):
+                raise NotImplementedError("get_output_embeddings not auto-handled")
+            def named_modules(self):
+                return [
+                    ("thinker.model.layers.35.mlp.down_proj", _FakePacked()),
+                    ("talker.model.layers.23.mlp.down_proj", _FakePacked()),
+                    ("token2wav.vocoder.linear", _FakePacked()),
+                ]
+
+        assert resolve_text_config(_FakeOmniCfg()).hidden_size == 2048
+        fake_omni = _FakeOmniRoot()
+        tlm, pref = resolve_text_lm(fake_omni)
+        assert tlm is fake_omni.thinker and pref == "thinker."
+        assert safe_get_input_embeddings(fake_omni) is None  # degrades cleanly without raising NotImplementedError
+        assert safe_get_output_embeddings(tlm) is fake_omni.thinker.lm_head
+        assert safe_get_input_embeddings(tlm) == "embed_ok"
+        text_mods = collect_text_growable_modules(fake_omni)
+        assert list(text_mods.keys()) == [
+            "thinker.model.layers.0.mlp.down_proj",
+            "thinker.model.layers.35.mlp.down_proj",
+        ], f"Non-text towers leaked into growable modules: {list(text_mods.keys())}"
+        assert _parse_bases_arg(["5,3"]) == [5, 3] and _parse_bases_arg(["5", "3"]) == [5, 3]
 
         print(
             "[PASS 10/10] Adversarial Foundation Hardening (K=100/193 C DLL tails, invalid nibble/trit clamping, "
-            "runtime CPUID FMV & zero -mavx2 flags, dual-license guard, 1-bit seed & frozen shard tamper rejection, "
-            "lossless .lqs seed verify, power-loss .bak recovery) PASS"
+            "runtime CPUID FMV & zero -mavx2 flags, dual-license guard, Omni .thinker routing & tower filtering, "
+            "1-bit seed & frozen shard tamper rejection, lossless .lqs seed verify, power-loss .bak recovery) PASS"
         )
         print("\nALL_STUDIO_PROTOTYPE_TESTS_PASS")
         return 0
