@@ -73,6 +73,16 @@ def _try_compile_cpu_native(src_c: Path, out_dir: Path, log_cb: Optional[Callabl
     prebuilt = PREBUILT_NATIVE_DIR / lib_name
     if prebuilt.is_file():
         shutil.copy2(prebuilt, out_lib)
+        # A prebuilt studio_runtime_cpu.dll isn't always the fully static GCC/MinGW build
+        # this function's own compile path produces (e.g. one built with clang-cl, which has
+        # no static libomp on Windows and needs libomp.dll alongside it). Carry along any
+        # sibling runtime DLL the prebuilt copy actually depends on, confirmed via real
+        # execution: without this, the packaged copy linked fine but failed to *load*
+        # ("Could not find module ... or one of its dependencies").
+        for dep_name in ("libomp.dll",):
+            dep = PREBUILT_NATIVE_DIR / dep_name
+            if dep.is_file():
+                shutil.copy2(dep, out_dir / dep_name)
         return out_lib, f"Copied prebuilt {lib_name}"
 
     cc = shutil.which("gcc") or shutil.which("clang")
