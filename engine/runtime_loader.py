@@ -43,7 +43,7 @@ try:
         LQS_MAGIC_V3,
         decode_lossless_chunk,
     )
-    from engine.continual_memory import ContinualMemoryBridge, ParameterGrowthBank  # type: ignore
+    from engine.continual_memory import ContinualMemoryBridge, ParameterGrowthBank, verify_seed_integrity  # type: ignore
 except ImportError:
     from low_ram_codec import (  # type: ignore
         LQP_FOOTER_V1,
@@ -52,7 +52,7 @@ except ImportError:
         LQS_MAGIC_V3,
         decode_lossless_chunk,
     )
-    from continual_memory import ContinualMemoryBridge, ParameterGrowthBank  # type: ignore
+    from continual_memory import ContinualMemoryBridge, ParameterGrowthBank, verify_seed_integrity  # type: ignore
 
 
 # ===========================================================================
@@ -416,11 +416,8 @@ def _unpack_packed_to_torch_fp32(
     gpr = k_pad // group_size
     if base == 3:
         # w_packed: (rows, D, k_pad // 4) uint8 -> 4 trits/byte (0->0, 1->+1, 2->-1)
+        # CUDA advanced indexing requires long/int/byte/bool indices (int16 crashes on CUDA!).
         lut = torch.tensor([0, 1, -1, 0], dtype=torch.int16, device=dev)
-        # PyTorch advanced indexing only accepts long/int/byte/bool tensors, not int16,
-        # so the index expressions themselves (not p) must be cast to long. This only
-        # reproduces on CUDA tensors -- CPU indexing silently tolerates int16 -- which is
-        # why it slipped past the CPU-only synthetic test suite until a real GPU run caught it.
         p = w_packed.to(torch.int16)
         c0 = lut[(p & 0x3).long()]
         c1 = lut[((p >> 2) & 0x3).long()]
@@ -1055,17 +1052,118 @@ def _instantiate_model_from_config(hf_cfg: Any, torch_dtype: Any) -> Any:
     return AutoModelForCausalLM.from_config(hf_cfg, torch_dtype=torch_dtype)
 
 
+class _ByteBatchEncoding(dict):
+    """Minimal HF-compatible encoding container returned by ByteLevelTokenizer."""
+
+    def __init__(self, input_ids: Any) -> None:
+        super().__init__(input_ids=input_ids)
+        self.input_ids = input_ids
+
+
+class ByteLevelTokenizer:
+    """Pure UTF-8 Byte-Level Language Model (BLM) codec (V=256, raw bytes 0..255, zero BPE/subword).
+
+    Matches Lucy's byte-level architecture (V=256 raw UTF-8 bytes) so BLM checkpoints run natively
+    in StudioLiveModel without ever introducing or requiring a subword/BPE tokenizer.
+    """
+
+    vocab_size: int = 256
+    is_byte_level: bool = True
+    chat_template: None = None
+
+    def __init__(self, eos_byte: int = 0, pad_byte: int = 0) -> None:
+        if not (0 <= int(eos_byte) <= 255) or not (0 <= int(pad_byte) <= 255):
+            raise ValueError("Byte-level EOS/PAD IDs must lie in 0..255.")
+        self.eos_token_id: int = int(eos_byte)
+        self.pad_token_id: int = int(pad_byte)
+
+    def encode(self, text: str) -> List[int]:
+        return list((text or "").encode("utf-8"))
+
+    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = True) -> str:
+        raw = bytearray()
+        for tid in token_ids:
+            iv = int(tid)
+            if skip_special_tokens and iv in (self.eos_token_id, self.pad_token_id):
+                continue
+            if 0 <= iv <= 255:
+                raw.append(iv)
+        return bytes(raw).decode("utf-8", errors="replace")
+
+    def convert_tokens_to_ids(self, tok: str) -> int:
+        # Pure BLM has no special subword string tokens
+        return -1
+
+    def __call__(self, text: str, return_tensors: Optional[str] = None) -> _ByteBatchEncoding:
+        ids = self.encode(text)
+        if not ids:
+            ids = [self.pad_token_id]
+        if return_tensors == "pt":
+            import torch
+            return _ByteBatchEncoding(torch.tensor([ids], dtype=torch.long))
+        return _ByteBatchEncoding(ids)
+
+
+_SUBWORD_TOKENIZER_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "tokenizer.model",
+    "spiece.model",
+)
+
+
+def select_model_tokenizer(
+    model_files_dir: Path,
+    text_cfg: Any = None,
+    mode: str = "auto",
+) -> Tuple[Any, bool]:
+    """Choose ByteLevelTokenizer for BLMs (including Lucy) or HF AutoTokenizer for subword checkpoints.
+
+    Selects pure byte-level (`V=256`, zero BPE/subword) whenever:
+      - `mode == "byte"`, OR
+      - `text_cfg` declares `byte_level=True` or `vocab_size <= 256` or a byte-level `model_type`, OR
+      - No subword tokenizer files exist in `model_files_dir`.
+    """
+    norm_mode = (mode or "auto").lower().strip()
+    if norm_mode == "byte":
+        return ByteLevelTokenizer(), True
+
+    is_blm_cfg = False
+    if text_cfg is not None:
+        if bool(getattr(text_cfg, "byte_level", False)):
+            is_blm_cfg = True
+        vsz = getattr(text_cfg, "vocab_size", None)
+        if isinstance(vsz, int) and 0 < vsz <= 256:
+            is_blm_cfg = True
+        mtype = str(getattr(text_cfg, "model_type", "") or "").lower()
+        if any(tok in mtype for tok in ("lucy", "blm", "byte")):
+            is_blm_cfg = True
+
+    has_subword_files = any((Path(model_files_dir) / fn).is_file() for fn in _SUBWORD_TOKENIZER_FILES)
+    if is_blm_cfg or not has_subword_files:
+        return ByteLevelTokenizer(), True
+
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(str(model_files_dir), local_files_only=True)
+    if tok.pad_token_id is None and tok.eos_token_id is not None:
+        tok.pad_token_id = tok.eos_token_id
+    return tok, False
+
+
 class StudioLiveModel:
-    """Live HuggingFace Causal LM (including multimodal/Omni) loaded directly from .lqp/.lqs with dynamic growth."""
+    """Live Causal LM (Byte-Level BLM or HF multimodal/Omni) loaded directly from .lqp/.lqs with dynamic growth."""
 
     def __init__(
         self,
         pkg_root: str | Path,
         device_target: str = "hybrid",
         context_len: int = 4096,
+        tokenizer_mode: str = "auto",
     ) -> None:
         import torch
-        from transformers import AutoConfig, AutoTokenizer
+        from transformers import AutoConfig
 
         self.pkg_root = Path(pkg_root).resolve()
         self.cfg = json.loads((self.pkg_root / "runtime_config.json").read_text(encoding="utf-8"))
@@ -1096,17 +1194,17 @@ class StudioLiveModel:
 
         if not (self.model_files_dir / "config.json").is_file():
             raise FileNotFoundError(
-                f"Missing {self.model_files_dir / 'config.json'}. Convert a full HuggingFace model folder "
-                "with config.json + tokenizer files to run live chat."
+                f"Missing {self.model_files_dir / 'config.json'}. Convert a model folder "
+                "with config.json (plus optional tokenizer files for non-BLM checkpoints) to run live chat."
             )
-
-        self.tokenizer = AutoTokenizer.from_pretrained(str(self.model_files_dir), local_files_only=True)
-        if self.tokenizer.pad_token_id is None and self.tokenizer.eos_token_id is not None:
-            self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
 
         hf_cfg = AutoConfig.from_pretrained(str(self.model_files_dir), local_files_only=True)
         self.hf_cfg = hf_cfg
         self.text_cfg = resolve_text_config(hf_cfg)
+
+        self.tokenizer, self.is_byte_level = select_model_tokenizer(
+            self.model_files_dir, self.text_cfg, mode=tokenizer_mode
+        )
 
         self.model = self._build_and_load_model(hf_cfg)
         self.text_lm, self.text_lm_prefix = resolve_text_lm(self.model)
@@ -1777,6 +1875,113 @@ class StudioLiveModel:
             "facts_consolidated": len(pairs),
             "results": results,
         }
+
+    def sleep_consolidate(
+        self,
+        memory_bridge: ContinualMemoryBridge,
+        steps_per_fact: int = 4,
+        lr: float = 0.05,
+        auto_pack: bool = True,
+        pack_after_steps: int = 8,
+        force_pack: bool = False,
+        base: Optional[int] = None,
+        digits: Optional[int] = None,
+    ) -> dict:
+        """Autonomous 'Sleep' Consolidation Cycle (Backprop-Free Lucy Plasticity -> Freeze -> Radix Pack).
+
+        1. Collects unconsolidated facts from `ContinualMemoryBridge` (new or updated since last sleep).
+        2. Auto-grows a fresh zero-init `lora_shard` if no active shard exists.
+        3. Distills each pending fact into the active grown shard via Lucy's backprop-free `learn_local()`.
+        4. Marks succeeded facts consolidated so future sleep cycles stay fast and incremental.
+        5. When the active shard matures (`train_steps >= pack_after_steps`) or `force_pack=True`,
+           freezes it (anti-forgetting seal) and packs it natively into Base-5 (4-bit) or Base-3 (2-bit)
+           `.lqg.pt` blocks to reclaim RAM/VRAM headroom.
+        6. Verifies the frozen Base-5/Base-3 seed archive SHA-256 is 100% untouched and records an
+           atomic receipt in `memory/sleep_log.json`.
+        """
+        pending = memory_bridge.unconsolidated_facts()
+        if not pending and not force_pack:
+            return {
+                "status": "IDLE",
+                "facts_consolidated": 0,
+                "facts_rolled_back": 0,
+                "frozen_shards": [],
+                "packed_shards": [],
+                "seed_status": "SKIPPED_IDLE",
+            }
+
+        params, active_ids = self._active_trainable_params()
+        auto_grew = None
+        if pending and not params:
+            auto_grew = self.grow_parameters(kind="lora_shard", rank=8, layers="top4", name="lucy_sleep")
+            params, active_ids = self._active_trainable_params()
+
+        active_sid = active_ids[-1] if active_ids else (auto_grew["shard_id"] if auto_grew else "unknown")
+        consolidated_keys: List[str] = []
+        rolled_back_keys: List[str] = []
+        per_fact_results: List[dict] = []
+
+        for fact in pending:
+            prompt_t = f"What is {fact['key']}?"
+            target_t = f"{fact['key']} is {fact['value']}."
+            res = self.learn_local(prompt_t, target_t, steps=steps_per_fact, lr=lr)
+            per_fact_results.append({"key": fact["key"], **res})
+            if res.get("status") == "LOCAL_LEARNED":
+                sid = (res.get("active_shards") or [active_sid])[-1]
+                memory_bridge.mark_fact_consolidated(fact["key"], sid)
+                consolidated_keys.append(fact["key"])
+            else:
+                rolled_back_keys.append(fact["key"])
+
+        frozen_ids: List[str] = []
+        packed_results: List[dict] = []
+        should_pack = bool(force_pack)
+        if not should_pack and auto_pack:
+            for sh in self.growth_bank.list_shards():
+                if not sh.get("frozen", False) and int(sh.get("train_steps", 0)) >= int(pack_after_steps):
+                    should_pack = True
+                    break
+
+        if auto_pack and should_pack:
+            frozen_ids = self.freeze_active_shards()
+            use_base = int(base if base is not None else self.cfg.get("base", 5))
+            use_digits = int(digits if digits is not None else (2 if use_base == 5 else 3))
+            packed_results = self.pack_frozen_shards_to_radix(base=use_base, digits=use_digits)
+
+        expected_sha = None
+        for receipt_cand in (
+            self.pkg_root / "weights" / "conversion_receipt.json",
+            self.pkg_root / "conversion_receipt.json",
+        ):
+            if receipt_cand.is_file():
+                try:
+                    expected_sha = json.loads(receipt_cand.read_text(encoding="utf-8")).get("output_sha256")
+                    if expected_sha:
+                        break
+                except (OSError, json.JSONDecodeError):
+                    expected_sha = None
+        seed_chk = verify_seed_integrity(self.weights_path, expected_sha256=expected_sha)
+        growth_sum = self.growth_bank.summary()
+
+        receipt = {
+            "status": "SLEEP_CONSOLIDATED" if (consolidated_keys or packed_results or frozen_ids) else "NO_CHANGES",
+            "facts_pending": len(pending),
+            "facts_consolidated": len(consolidated_keys),
+            "facts_rolled_back": len(rolled_back_keys),
+            "consolidated_keys": consolidated_keys,
+            "rolled_back_keys": rolled_back_keys,
+            "auto_grew": auto_grew["shard_id"] if auto_grew else None,
+            "frozen_shards": frozen_ids,
+            "packed_shards": packed_results,
+            "seed_status": seed_chk.get("status", "UNKNOWN"),
+            "seed_sha256": seed_chk.get("actual_sha256"),
+            "total_grown_params": growth_sum["total_grown_params"],
+            "active_shards": growth_sum["active_shard_count"],
+            "frozen_shard_count": growth_sum["frozen_shard_count"],
+        }
+        memory_bridge.record_sleep_cycle(receipt)
+        return receipt
+
 
     def generate_reply(
         self,

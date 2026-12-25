@@ -40,6 +40,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -1099,3 +1100,187 @@ class ContinualMemoryBridge:
 
     def session_turn_count(self) -> int:
         return len(self._load_session_doc().get("turns", []))
+
+    # -----------------------------------------------------------------------
+    # Autonomous Conversational Fact Extraction & Sleep Consolidation Ledger
+    # -----------------------------------------------------------------------
+
+    def auto_extract_and_teach(self, user_text: str) -> List[dict]:
+        """Extract conservative personal/project facts from natural chat & commit via skip_idx guard.
+
+        Skips unchanged (key, value) pairs so repeated phrasing never bumps revision counts
+        or triggers unnecessary sleep consolidation cycles.
+        """
+        candidates = extract_candidate_facts(user_text)
+        if not candidates:
+            return []
+        existing = {
+            f["key"].strip().lower(): f["value"].strip().lower()
+            for f in self.state.get("facts", [])
+        }
+        committed: List[dict] = []
+        for k, v in candidates:
+            if existing.get(k.strip().lower()) == v.strip().lower():
+                continue
+            res = self.teach(k, v, source="auto_chat")
+            if res.get("status") == "COMMITTED":
+                existing[k.strip().lower()] = v.strip().lower()
+                committed.append(res)
+        return committed
+
+    def unconsolidated_facts(self) -> List[dict]:
+        """Return facts added or updated since their last weight-consolidation sleep cycle."""
+        pending: List[dict] = []
+        for f in self.state.get("facts", []):
+            rev = int(f.get("revision", 1))
+            cons_rev = int(f.get("consolidated_revision", 0))
+            if cons_rev < rev:
+                pending.append(dict(f))
+        return pending
+
+    def mark_fact_consolidated(self, key: str, shard_id: str) -> bool:
+        """Stamp a fact's current revision as distilled into a grown parameter shard."""
+        clean_key = key.strip().lower()
+        for f in self.state.get("facts", []):
+            if f["key"].strip().lower() == clean_key:
+                f["consolidated_revision"] = int(f.get("revision", 1))
+                f["consolidated_shard_id"] = shard_id
+                f["consolidated_utc"] = _utc_now()
+                self._save_state()
+                return True
+        return False
+
+    @property
+    def sleep_log_path(self) -> Path:
+        return self.memory_dir / "sleep_log.json"
+
+    def _load_sleep_doc(self) -> dict:
+        if self.sleep_log_path.is_file():
+            try:
+                return json.loads(self.sleep_log_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        return {"schema_version": MEMORY_SCHEMA_VERSION, "updated_utc": _utc_now(), "cycles": []}
+
+    def record_sleep_cycle(self, receipt: dict, max_cycles: int = 128) -> Path:
+        """Atomically append a Sleep Consolidation receipt to memory/sleep_log.json."""
+        doc = self._load_sleep_doc()
+        cycles: List[dict] = doc.setdefault("cycles", [])
+        entry = {"utc": _utc_now(), **receipt}
+        cycles.append(entry)
+        if len(cycles) > max_cycles:
+            doc["cycles"] = cycles[-max_cycles:]
+        doc["updated_utc"] = _utc_now()
+        _write_json_atomic(self.sleep_log_path, doc)
+        return self.sleep_log_path
+
+    def list_sleep_cycles(self) -> List[dict]:
+        return list(self._load_sleep_doc().get("cycles", []))
+
+
+_QUESTION_LEAD_RE = re.compile(
+    r"^\s*(?:what|who|where|when|why|how|do|does|did|can|could|is|are|was|were|will|would|should|have|has)\b",
+    re.IGNORECASE,
+)
+
+_FACT_STOP_KEYS = {
+    "it", "this", "that", "there", "here", "something", "anything", "nothing",
+    "everything", "question", "problem", "issue", "answer", "thought", "idea",
+}
+
+
+def _clean_extracted_phrase(text: str, max_len: int = 96) -> str:
+    cleaned = re.sub(r"\s+", " ", text).strip(" \t\r\n.,;:!\"'()-")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip(" ,;:-")
+    return cleaned
+
+
+def extract_candidate_facts(user_text: str) -> List[Tuple[str, str]]:
+    """Conservatively extract high-confidence personal/project (key, value) facts from chat.
+
+    Designed for zero false positives on questions or code snippets:
+      - Ignores questions ending in '?' or starting with interrogative words.
+      - Recognizes explicit cues ("remember that X is Y", "my name is X", "call me X",
+        "my favorite X is Y", "my <subject> is <value>", "I live in <place>",
+        "I am working on <project>").
+    """
+    raw = (user_text or "").strip()
+    if not raw or len(raw) > 500 or raw.startswith("/"):
+        return []
+
+    results: List[Tuple[str, str]] = []
+    seen_keys: set[str] = set()
+
+    def _add(k: str, v: str) -> None:
+        ck = _clean_extracted_phrase(k, max_len=48)
+        cv = _clean_extracted_phrase(v, max_len=96)
+        if not ck or not cv or len(ck) < 2 or len(cv) < 1:
+            return
+        low_k = ck.lower()
+        if low_k in _FACT_STOP_KEYS or low_k in seen_keys:
+            return
+        if cv.lower() in ("what", "who", "where", "when", "why", "how", "?"):
+            return
+        seen_keys.add(low_k)
+        results.append((ck, cv))
+
+    # Split multi-sentence turns while ignoring question sentences
+    clauses = re.split(r"(?<=[.!;\n])\s+", raw)
+    for clause in clauses:
+        s = clause.strip()
+        if not s or "?" in s or _QUESTION_LEAD_RE.match(s):
+            continue
+
+        # 1. Explicit "remember (that) <key> is/are/= <val>"
+        m = re.match(
+            r"^(?:please\s+)?(?:remember|don'?t\s+forget|note)\s+(?:that\s+)?([A-Za-z][A-Za-z0-9 _'-]{1,42}?)\s+(?:is|are|=)\s+(.+)$",
+            s,
+            re.IGNORECASE,
+        )
+        if m:
+            k_part, v_part = m.group(1).strip(), m.group(2).strip()
+            k_part = re.sub(r"^my\s+", "", k_part, flags=re.IGNORECASE)
+            _add(k_part, v_part)
+            continue
+
+        # 2. "my name is <name>" / "call me <name>"
+        m = re.match(r"^(?:hi[,!\s]+|hello[,!\s]+|hey[,!\s]+)?(?:my\s+name\s+is|call\s+me)\s+([A-Za-z][A-Za-z0-9 .'-]{1,40})$", s, re.IGNORECASE)
+        if m:
+            _add("user name", m.group(1))
+            continue
+
+        # 3. "my favorite <thing> is <val>"
+        m = re.match(
+            r"^my\s+favou?rite\s+([A-Za-z][A-Za-z0-9 _'-]{1,32}?)\s+is\s+(.+)$",
+            s,
+            re.IGNORECASE,
+        )
+        if m:
+            _add(f"favorite {m.group(1).strip()}", m.group(2))
+            continue
+
+        # 4. "my <1-4 word subject> is <val>"
+        m = re.match(
+            r"^my\s+([A-Za-z][A-Za-z0-9 _'-]{1,34}?)\s+is\s+(.+)$",
+            s,
+            re.IGNORECASE,
+        )
+        if m and len(m.group(1).split()) <= 4:
+            _add(m.group(1), m.group(2))
+            continue
+
+        # 5. "I live in <place>"
+        m = re.match(r"^i\s+live\s+in\s+([A-Za-z0-9 ,.'-]{2,64})$", s, re.IGNORECASE)
+        if m:
+            _add("location", m.group(1))
+            continue
+
+        # 6. "I am / I'm working on <project>"
+        m = re.match(r"^i(?:'m|\s+am)\s+working\s+on\s+(.{2,80})$", s, re.IGNORECASE)
+        if m:
+            _add("current project", m.group(1))
+            continue
+
+    return results
+

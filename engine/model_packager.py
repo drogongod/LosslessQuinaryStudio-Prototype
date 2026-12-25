@@ -345,13 +345,14 @@ def _print_help() -> None:
         "                         Online AdamW update strictly on unfrozen grown parameters\n"
         "  /consolidate [local|grad]\n"
         "                         Distill taught memory facts into active grown parameters\n"
+        "  /sleep [pack]          Run autonomous Sleep Consolidation (Lucy local plasticity -> freeze -> Base-5/3 pack -> verify seed)\n"
         "  /teach <key> = <fact>  Store/update a continual memory fact (skip_idx rollback-guarded)\n"
         "  /recall <query>        Query persistent continual memory\n"
         "  /forget <key>          Remove a fact from continual memory\n"
-        "  /memory                List all persistent continual-learning facts\n"
+        "  /memory                List all persistent continual-learning facts & sleep status\n"
         "  /reset                 Clear saved conversation turns (keeps taught facts & grown params)\n"
         "  /help                  Show this command reference\n"
-        "  /quit                  Exit launcher\n"
+        "  /quit                  Auto-sleep unconsolidated memories (unless --no-auto-learn) & exit\n"
     )
 
 
@@ -379,9 +380,16 @@ def _handle_slash_command(
         return True
     if cmd == "/memory":
         facts = memory.list_facts()
-        print(f"[MEMORY] {len(facts)} fact(s) | lucy_bridge={memory.lucy_status}")
+        pending = memory.unconsolidated_facts()
+        cycles = memory.list_sleep_cycles()
+        print(
+            f"[MEMORY] {len(facts)} fact(s) ({len(pending)} pending sleep) | "
+            f"sleep_cycles={len(cycles)} | lucy_bridge={memory.lucy_status}"
+        )
         for i, f in enumerate(facts, 1):
-            print(f"  {i}. {f['key']} = {f['value']} (rev {f.get('revision', 1)})")
+            rev = int(f.get("revision", 1))
+            tag = "consolidated" if int(f.get("consolidated_revision", 0)) >= rev else "pending-sleep"
+            print(f"  {i}. {f['key']} = {f['value']} (rev {rev}, {tag})")
         return True
     if cmd in ("/teach", "/update"):
         if "=" in arg:
@@ -495,6 +503,18 @@ def _handle_slash_command(
         res = live_model.consolidate_memory(memory, mode=mode)
         print(f"[CONSOLIDATE {res['status']}] mode={mode} facts={res['facts_consolidated']}")
         return True
+    if cmd == "/sleep":
+        if live_model is None:
+            print("[SLEEP] Live PyTorch model not loaded.")
+            return True
+        force_pack = "pack" in arg.lower() or "force" in arg.lower()
+        res = live_model.sleep_consolidate(memory, force_pack=force_pack)
+        print(
+            f"[SLEEP {res['status']}] facts={res.get('facts_consolidated', 0)} | "
+            f"frozen={res.get('frozen_shards', [])} | packed={len(res.get('packed_shards', []))} | "
+            f"seed={res.get('seed_status')}"
+        )
+        return True
 
     if cmd == "/seed":
         weights_path = PKG_ROOT / json.loads(CONFIG_PATH.read_text(encoding="utf-8"))["weights_file"]
@@ -522,6 +542,9 @@ def main() -> int:
     ap.add_argument("--lucy-dir", type=str, default=None, help="Optional lucy_r22 directory for live Colony bridge")
     ap.add_argument("--colony-path", type=str, default=None, help="Optional Lucy colony JSON path")
     ap.add_argument("--no-memory", action="store_true", help="Disable continual memory context injection")
+    ap.add_argument("--no-auto-learn", action="store_true", help="Disable automatic conversational fact capture & auto-sleep on exit")
+    ap.add_argument("--byte-level", action="store_true", help="Force pure UTF-8 Byte-Level Language Model (BLM, V=256, zero BPE/subword) tokenizer")
+    ap.add_argument("--sleep-only", action="store_true", help="Run Autonomous Sleep Consolidation (Lucy local plasticity -> freeze -> Base-5/3 pack -> verify seed) and exit")
     ap.add_argument("--fresh-session", action="store_true", help="Start without loading prior session turns (keeps taught facts)")
     ap.add_argument("--self-test", action="store_true", help="Verify bundled native DLL/SO against exact oracle")
     ap.add_argument("--verify-archive", action="store_true", help="Verify on-disk .lqp weights via native C DLL")
@@ -556,7 +579,10 @@ def main() -> int:
     print(f"Memory Target : {args.device.upper()} (context={args.context_len} tokens)")
     print(f"Parameters    : base={gs['base_param_count']:,} | grown=+{gs['total_grown_params']:,} | shards={gs['shard_count']}")
     print(f"Freed Space   : {gs['freed_headroom_bytes']/1e6:.2f} MB reclaimed for parameter growth")
-    print(f"Continual Mem : {len(memory.list_facts())} facts | {memory.session_turn_count()} saved turns | bridge={memory.lucy_status}")
+    print(
+        f"Continual Mem : {len(memory.list_facts())} facts ({len(memory.unconsolidated_facts())} pending sleep) | "
+        f"{memory.session_turn_count()} saved turns | {len(memory.list_sleep_cycles())} sleep cycles | bridge={memory.lucy_status}"
+    )
     print("=" * 72)
 
     if args.info:
@@ -574,15 +600,34 @@ def main() -> int:
         has_hf = False
 
     if not has_hf:
-        print("Runtime note: Native DLL verified OK. Install torch + transformers to run full live chat & parameter growth.")
+        print("Runtime note: Native DLL verified OK. Install torch + transformers to run full live chat, parameter growth & sleep consolidation.")
         return 0
 
-    live_model = StudioLiveModel(PKG_ROOT, device_target=args.device, context_len=args.context_len)
+    live_model = StudioLiveModel(
+        PKG_ROOT,
+        device_target=args.device,
+        context_len=args.context_len,
+        tokenizer_mode="byte" if args.byte_level else "auto",
+    )
+
+    if args.sleep_only:
+        res = live_model.sleep_consolidate(memory, force_pack=True)
+        print(
+            f"[SLEEP-ONLY {res['status']}] consolidated={res.get('facts_consolidated', 0)} | "
+            f"frozen={res.get('frozen_shards', [])} | packed={len(res.get('packed_shards', []))} | "
+            f"seed={res.get('seed_status')}"
+        )
+        return 0 if res.get("seed_status") in ("SEED_INTACT", "PASS", "SKIPPED_IDLE") else 1
+
     history: list = [] if args.fresh_session else memory.get_recent_turns(max_turns=8)
     if history:
         print(f"[CONTINUITY] Restored {len(history) // 2} previous turn(s) from memory/session_history.json.")
 
     def _run_turn(user_text: str) -> None:
+        if not args.no_memory and not args.no_auto_learn:
+            learned = memory.auto_extract_and_teach(user_text)
+            for item in learned:
+                print(f"[AUTO-MEMORY] Remembered {item['key']!r} = {item['value']!r} (rev via {item['action']}, skip_idx guarded)")
         msgs = []
         if not args.no_memory:
             ctx = memory.build_context_block(user_text)
@@ -606,7 +651,7 @@ def main() -> int:
         _run_turn(args.prompt)
         return 0
 
-    print("Live chat ready! Type /help for parameter growth (/grow), Lucy local learning (/learn-local), and memory (/teach).")
+    print("Live chat ready! Type /help for parameter growth (/grow), Lucy local learning (/learn-local), /sleep, and memory (/teach).")
     while True:
         try:
             prompt = input("\nYou> ").strip()
@@ -620,6 +665,17 @@ def main() -> int:
                 break
             continue
         _run_turn(prompt)
+
+    if not args.no_memory and not args.no_auto_learn:
+        pending = memory.unconsolidated_facts()
+        if pending:
+            print(f"\n[AUTO-SLEEP] Consolidating {len(pending)} new/updated memory fact(s) into grown parameters before exit...")
+            res = live_model.sleep_consolidate(memory)
+            print(
+                f"[AUTO-SLEEP {res['status']}] consolidated={res.get('facts_consolidated', 0)} | "
+                f"frozen={res.get('frozen_shards', [])} | packed={len(res.get('packed_shards', []))} | "
+                f"seed={res.get('seed_status')}"
+            )
     return 0
 
 

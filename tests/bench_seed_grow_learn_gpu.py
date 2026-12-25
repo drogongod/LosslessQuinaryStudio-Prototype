@@ -238,24 +238,23 @@ def main() -> int:
     ap.add_argument(
         "--_single-base",
         type=int,
-        default=None,
         choices=[3, 5],
-        help=argparse.SUPPRESS,  # internal: used by the per-base subprocess re-exec below
+        default=None,
+        help=argparse.SUPPRESS,
     )
     args = ap.parse_args()
 
-    bases = _parse_bases_arg(args.bases)
     model_path = Path(args.model).resolve()
     out_root = Path(args.out).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
+    # Child mode: run exactly ONE base in a fresh OS process (clean <= 1024 MB RSS baseline!)
     if args._single_base is not None:
-        # Running inside a per-base child process (see dispatch below): do exactly
-        # one base and print its result as a JSON line the parent can parse.
-        result = run_one_base(
+        base = int(args._single_base)
+        res = run_one_base(
             model_path=model_path,
             out_root=out_root,
-            base=args._single_base,
+            base=base,
             device=args.device,
             rank=args.rank,
             layers=args.layers,
@@ -263,46 +262,66 @@ def main() -> int:
             lr=args.lr,
             max_new_tokens=args.max_new_tokens,
         )
-        print("SINGLE_BASE_RESULT_JSON:" + json.dumps(result))
+        per_base_json = out_root / f"seed_b{base}_result.json"
+        per_base_json.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
         return 0
 
-    # Each base packages a full model from scratch under a strict RAM hard cap
-    # (low_ram_codec's <=1GB streaming guarantee). Running multiple bases back
-    # to back in ONE process accumulates PyTorch/CPython allocator pools and
-    # already-imported library memory that gc.collect()/empty_cache() cannot
-    # return to the OS, so a later base's genuinely-fresh RSS baseline would
-    # look artificially inflated by an earlier base's leftovers. Re-exec this
-    # same script once per base in its own child process instead, matching how
-    # a real user actually invokes a single conversion (never twice in one
-    # long-lived interpreter).
+    bases = _parse_bases_arg(args.bases)
     results = []
-    for base in bases:
-        child_argv = [
-            sys.executable, "-I", str(Path(__file__).resolve()),
-            "--model", str(model_path),
-            "--out", str(out_root),
-            "--device", args.device,
-            "--rank", str(args.rank),
-            "--layers", args.layers,
-            "--steps", str(args.steps),
-            "--lr", str(args.lr),
-            "--max-new-tokens", str(args.max_new_tokens),
-            "--_single-base", str(base),
-        ]
-        proc = subprocess.run(child_argv, capture_output=True, text=True, check=False)
-        print(proc.stdout)
-        if proc.stderr:
-            print(proc.stderr, file=sys.stderr)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Base-{base} child process failed with exit code {proc.returncode}")
-        marker = "SINGLE_BASE_RESULT_JSON:"
-        line = next((ln for ln in proc.stdout.splitlines() if ln.startswith(marker)), None)
-        if line is None:
-            raise RuntimeError(f"Base-{base} child process produced no result JSON")
-        results.append(json.loads(line[len(marker):]))
+    if len(bases) == 1:
+        results.append(
+            run_one_base(
+                model_path=model_path,
+                out_root=out_root,
+                base=bases[0],
+                device=args.device,
+                rank=args.rank,
+                layers=args.layers,
+                steps=args.steps,
+                lr=args.lr,
+                max_new_tokens=args.max_new_tokens,
+            )
+        )
+    else:
+        # Spawn one fresh subprocess per base so PyTorch/CPython allocator pools from Base-5
+        # never inflate OS RSS during Base-3's strict <= 1024 MB streaming conversion!
+        script_path = Path(__file__).resolve()
+        for base in bases:
+            per_base_json = out_root / f"seed_b{base}_result.json"
+            if per_base_json.exists():
+                per_base_json.unlink()
+            cmd = [
+                sys.executable,
+                "-B",
+                str(script_path),
+                "--model",
+                str(model_path),
+                "--out",
+                str(out_root),
+                "--device",
+                args.device,
+                "--rank",
+                str(args.rank),
+                "--layers",
+                args.layers,
+                "--steps",
+                str(args.steps),
+                "--lr",
+                str(args.lr),
+                "--max-new-tokens",
+                str(args.max_new_tokens),
+                "--_single-base",
+                str(base),
+            ]
+            proc = subprocess.run(cmd, check=False)
+            if proc.returncode != 0 or not per_base_json.is_file():
+                raise RuntimeError(
+                    f"Isolated child process failed for Base-{base} (exit={proc.returncode})."
+                )
+            results.append(json.loads(per_base_json.read_text(encoding="utf-8")))
 
     receipt = {
-        "schema_version": "2.3.8",
+        "schema_version": "2.3.9",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "source_model": str(model_path),
         "device": args.device,

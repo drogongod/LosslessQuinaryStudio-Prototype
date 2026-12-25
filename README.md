@@ -10,10 +10,13 @@ License: **Dual-Licensed — PolyForm Noncommercial License 1.0.0 (free noncomme
    - `Lossless Exact`: Bit-exact `LQSP3` streaming archive verified back from disk (`raw_bits_mismatch == 0`, preserving `-0.0`, subnormals, NaN/Inf, and sparse outliers).
    - `D=4 / D=3 / D=2 / D=1`: Packed `LQPP1` G=128 MSB-first runtime format with real measured relative L2 error in the receipt.
 4. **Strict `<= 1 GB` Peak RAM Streaming**: Zero `import torch` during `.safetensors` conversion, byte-budgeted row chunks, and live OS RSS monitoring.
-5. **Live Model Chat + Stackable Parameter Growth + Lucy Backprop-Free Local Learning**:
-   - **Live `.lqp` / `.lqs` Causal LM Chat** (`launch_model.py`): unified `torch.inference_mode()` decode, multimodal/Omni prefix resolution (`thinker.*`, `language_model.*`), tied `lm_head` binding, and automatic cross-restart session continuity (`memory/session_history.json`).
+5. **Live Model Chat (Byte-Level BLM & HF Checkpoints) + Stackable Parameter Growth + Lucy Local Learning**:
+   - **Live `.lqp` / `.lqs` Chat (`launch_model.py`)**: supports **Byte-Level Language Models (BLM, `V=256` raw UTF-8 bytes `0..255`, zero BPE/subword — matching Lucy's strict byte-level invariant)** automatically or via `--byte-level`, as well as external HuggingFace multimodal/Omni checkpoints (`thinker.*`, `language_model.*`), unified `torch.inference_mode()` decode, tied `lm_head` binding, and automatic cross-restart session continuity (`memory/session_history.json`).
    - **True Parameter Growth** (`/grow`, `/freeze`, `/pack-shards`): spend RAM/VRAM reclaimed by Base-3/Base-5 compression to grow zero-initialized LoRA shards or physical SiLU neurons (`0.00e+00` perturbation at birth) on both `.lqp` and lossless `.lqs` seeds, seal mature shards with SHA-256 checksums, and compress frozen shards natively into Base-5 (4-bit) or Base-3 (2-bit) `.lqg.pt` blocks.
-   - **Lucy-Style Backprop-Free Local Learning & Continual Memory** (`/learn-local`, `/teach`, `/update`, `/recall`, `/consolidate`): three-factor local plasticity strictly on active grown parameters (zero global backward graph over frozen base layers, atomic rollback if error increases) plus persistent `memory/continual_memory.json` with Lucy-R22's `skip_idx` neighbor-regression guard and automatic `.bak` power-loss recovery.
+   - **Lucy-Style Backprop-Free Local Learning, Autonomous Fact Capture & Sleep Consolidation** (`/learn-local`, `/sleep`, `--sleep-only`, `/teach`, `/update`, `/recall`, `/consolidate`):
+     - Automatically captures high-confidence personal/project facts during natural conversation into `memory/continual_memory.json` with Lucy-R22's `skip_idx` rollback guard and `.bak` power-loss recovery (opt-out with `--no-auto-learn`).
+     - Runs autonomous **Sleep Consolidation** (`/sleep [pack]`, `--sleep-only`, or automatically on clean chat exit): distills unconsolidated memories into active grown shards via backprop-free Lucy three-factor local plasticity, freezes & packs mature shards natively into Base-5 (4-bit) or Base-3 (2-bit) `.lqg.pt` blocks, verifies the Base-5/Base-3 seed SHA-256 is untouched, and writes an atomic receipt to `memory/sleep_log.json`.
+   - **2-Tab Desktop Studio GUI (`studio_gui.py`)**: Tab 1 converts & packages models under `<= 1 GB` RAM; Tab 2 (**Chat, Memory & Growth**) inspects any converted package with zero PyTorch at startup, lets you add verified memories directly, and provides one-click **Launch Live Chat**, **Run Sleep Consolidation**, and **Verify Base-5/3 Seed**.
    - **Cryptographic Base-5 / Base-3 Seed Protection** (`--verify-seed`, `/seed`): verifies exact `.lqp`/`.lqs` SHA-256 hash, native C DLL oracle match, and frozen growth-shard seals before and after growth.
 6. **Portable Runtime-Dispatched Native C & CUDA Libraries**:
    - `native_src/studio_runtime_cpu.c` uses GCC/Clang function multiversioning (`__attribute__((target("avx2,fma")))`) with a cached runtime CPUID check (`__builtin_cpu_supports`) — **zero `-mavx2`/`-mfma` flags on any compiler command line**, so one standalone binary runs fast on AVX2+FMA hosts and safely falls back without `SIGILL` on non-AVX2 CPUs or VMs (and links `-static` on Windows MinGW).
@@ -21,7 +24,7 @@ License: **Dual-Licensed — PolyForm Noncommercial License 1.0.0 (free noncomme
    - `weights/` (`.lqs` or `.lqp` + `conversion_receipt.json` with SHA-256 & peak RSS)
    - `model_files/` (read-only copies of `config.json`, tokenizer files, and upstream model `LICENSE`)
    - `runtime/` (`low_ram_codec.py`, `continual_memory.py`, `runtime_loader.py`)
-   - `memory/` & `growth/` (persistent facts, session history, and stackable growth shards)
+   - `memory/` & `growth/` (persistent facts, session history, sleep consolidation log, and stackable growth shards)
    - `native/` (compiled CPU/CUDA DLL/SO + full `native/src/*.c` & `*.cu` source code + rebuild scripts)
    - `runtime_config.json` (your chosen **CPU RAM / GPU VRAM / Hybrid Split** + context length)
    - `launch_model.py` + `Run_Model.bat`
@@ -30,11 +33,11 @@ License: **Dual-Licensed — PolyForm Noncommercial License 1.0.0 (free noncomme
 ## Quick Start
 - **Windows GUI**: Double-click `Run_Studio.bat` (or run `python studio_gui.py`).
 - **Build Native Libraries Manually**: Run `build_native_dlls.bat` (Windows) or `./build_native_libs.sh` (Linux/macOS).
-- **Run 10-Stage Adversarial Verification Suite**:
+- **Run 11-Stage Adversarial Verification Suite**:
   ```bash
   python tests/test_studio_prototype.py
   ```
-  Verifies Base-3 & Base-5 bit-exact lossless read-back, `<= 1 GB` peak RSS, monotonic packed L2 error, portable 0-warning C runtime (including `K=100/193` tails and invalid nibble/trit clamping), parameter growth + Lucy local plasticity + radix consolidation, anti-amnesia session continuity, 1-bit seed & frozen shard tamper rejection, and power-loss `.bak` recovery.
+  Verifies Base-3 & Base-5 bit-exact lossless read-back, `<= 1 GB` peak RSS, monotonic packed L2 error, portable 0-warning C runtime (including `K=100/193` tails and invalid nibble/trit clamping), parameter growth + Lucy local plasticity + radix consolidation, anti-amnesia session continuity, autonomous conversational fact capture + Sleep Consolidation, 2-tab Studio GUI smoke/inspector, 1-bit seed & frozen shard tamper rejection, and power-loss `.bak` recovery.
 - **Run One-Command RTX 4090 GPU Proof Harness**:
   ```bash
   python tests/bench_seed_grow_learn_gpu.py --model /path/to/hf_model --bases 5,3

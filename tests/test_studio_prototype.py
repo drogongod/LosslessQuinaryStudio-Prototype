@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import struct
 import subprocess
@@ -172,7 +173,7 @@ def run_all_tests() -> int:
         assert scan["tensor_count"] == 4, scan
         assert scan["total_params"] == (64 * 256 + 64 * 128 + 10 + 128), scan
         assert scan["linear_share"] > 0.9, scan
-        print(f"[PASS 1/10] Quick scan OK: {scan['tensor_count']} tensors, {scan['total_params']} params, linear_share={scan['linear_share']:.3f}")
+        print(f"[PASS 1/11] Quick scan OK: {scan['tensor_count']} tensors, {scan['total_params']} params, linear_share={scan['linear_share']:.3f}")
 
         # 2. Lossless Exact (stop=4) in Base-3 & Base-5 -> raw_bits_mismatch == 0
         for base in (3, 5):
@@ -183,7 +184,7 @@ def run_all_tests() -> int:
             assert rec["peak_rss_under_cap"] is True and rec["peak_rss_mb"] < 512.0, rec
             assert out_lqs.is_file() and out_lqs.stat().st_size > 0
             print(
-                f"[PASS 2/10] Lossless Base-{base}: raw_bits_mismatch=0 | "
+                f"[PASS 2/11] Lossless Base-{base}: raw_bits_mismatch=0 | "
                 f"ratio={rec['ratio_vs_orig']:.4f}x | neg_zeros={rec['neg_zero_count']} | peak_rss={rec['peak_rss_mb']} MB"
             )
 
@@ -200,7 +201,7 @@ def run_all_tests() -> int:
             assert l2_by_stop[2] < l2_by_stop[1], f"Base-{base} D=3 vs D=2 error not strictly monotonic: {l2_by_stop}"
             assert l2_by_stop[1] < l2_by_stop[0], f"Base-{base} D=2 vs D=1 error not strictly monotonic: {l2_by_stop}"
             print(
-                f"[PASS 3/10] Packed Base-{base} strictly monotonic L2 error: "
+                f"[PASS 3/11] Packed Base-{base} strictly monotonic L2 error: "
                 f"D=3={l2_by_stop[2]:.6f} < D=2={l2_by_stop[1]:.6f} < D=1={l2_by_stop[0]:.6f}"
             )
 
@@ -247,7 +248,7 @@ def run_all_tests() -> int:
         )
         assert proc.returncode == 0, f"launch_model.py --self-test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
         assert "LAUNCHER_SELF_TEST_PASS" in proc.stdout, proc.stdout
-        print(f"[PASS 4/10] Packaged model + 0-warning C lib + launcher oracle:\n  " + proc.stdout.strip().replace("\n", "\n  "))
+        print(f"[PASS 4/11] Packaged model + 0-warning C lib + launcher oracle:\n  " + proc.stdout.strip().replace("\n", "\n  "))
 
         # Also test Base-3 package launcher self-test!
         pkg_b3 = tmp / "packaged_qwen_b3_d2"
@@ -267,7 +268,7 @@ def run_all_tests() -> int:
             check=False,
         )
         assert proc3.returncode == 0 and "LAUNCHER_SELF_TEST_PASS" in proc3.stdout, proc3.stdout + proc3.stderr
-        print(f"[PASS 5/10] Base-3 RAM package + C oracle: {proc3.stdout.strip().splitlines()[-1]}")
+        print(f"[PASS 5/11] Base-3 RAM package + C oracle: {proc3.stdout.strip().splitlines()[-1]}")
 
         # 6. Read-only source guard + Cancel cleanup check
         guard_tripped = False
@@ -289,7 +290,7 @@ def run_all_tests() -> int:
         assert not cancel_out.exists(), "Cancelled run left output file behind!"
         leftover_tmps = list(tmp.glob(".cancelled_run.*.tmp"))
         assert not leftover_tmps, f"Cancelled run left temp files behind: {leftover_tmps}"
-        print(f"[PASS 6/10] Read-only guard & Cancel cleanup OK | Peak RSS={pkg_rec['peak_rss_mb']} MB (< 1024 MB cap)")
+        print(f"[PASS 6/11] Read-only guard & Cancel cleanup OK | Peak RSS={pkg_rec['peak_rss_mb']} MB (< 1024 MB cap)")
 
         # 7. On-disk Base-5 & Base-3 seed verification (--verify-seed + --info)
         for label, pdir in (("Base-5", pkg_dir), ("Base-3", pkg_b3)):
@@ -309,7 +310,7 @@ def run_all_tests() -> int:
             check=False,
         )
         assert proc_info.returncode == 0 and "Freed Space" in proc_info.stdout, proc_info.stdout + proc_info.stderr
-        print("[PASS 7/10] Base-5 & Base-3 Seed Integrity (--verify-seed: SHA-256 + C DLL + on-disk .lqp oracle) PASS")
+        print("[PASS 7/11] Base-5 & Base-3 Seed Integrity (--verify-seed: SHA-256 + C DLL + on-disk .lqp oracle) PASS")
 
         # 8. Parameter Growth + Lucy Backprop-Free Local Learning + Base-5/Base-3 Radix Consolidation + Continual Memory
         from engine.continual_memory import ContinualMemoryBridge, ParameterGrowthBank
@@ -433,7 +434,7 @@ def run_all_tests() -> int:
 
         gs = gbank_reloaded.summary()
         print(
-            f"[PASS 8/10] Parameter Growth (+{gs['total_grown_params']:,} params, LoRA+Neurons, zero-init=0.00e+00) "
+            f"[PASS 8/11] Parameter Growth (+{gs['total_grown_params']:,} params, LoRA+Neurons, zero-init=0.00e+00) "
             f"+ Lucy Local Plasticity (loss {loc1['loss_before']:.4f}->{loc2['loss_after']:.4f}) "
             f"+ Base-5/Base-3 Radix Consolidation + Frozen Seal + Post-Growth Seed Verify PASS"
         )
@@ -458,7 +459,7 @@ def run_all_tests() -> int:
             check=False,
         )
         assert proc_gh.returncode == 0 and "--bases" in proc_gh.stdout, proc_gh.stdout + proc_gh.stderr
-        print("[PASS 9/10] Cross-restart session continuity (anti-amnesia) + GPU Seed-Grow-Learn harness CLI PASS")
+        print("[PASS 9/11] Cross-restart session continuity (anti-amnesia) + GPU Seed-Grow-Learn harness CLI PASS")
 
         # 10. Adversarial Foundation Hardening Stress Tests
         import ctypes as _ct
@@ -722,10 +723,209 @@ def run_all_tests() -> int:
         ], f"Non-text towers leaked into growable modules: {list(text_mods.keys())}"
         assert _parse_bases_arg(["5,3"]) == [5, 3] and _parse_bases_arg(["5", "3"]) == [5, 3]
 
+        # 10i. Real-GPU Base-3 CUDA regression guards (Claude 2026-12-24 commit 56210e0):
+        #  - LUT advanced indexing in runtime_loader.py MUST cast to .long() (int16 crashes on CUDA!)
+        #  - Multi-base GPU proof harness MUST isolate each base in its own child process (--_single-base)
+        rl_txt = (STUDIO_ROOT / "engine" / "runtime_loader.py").read_text(encoding="utf-8")
+        assert "lut[p & 0x3]" not in rl_txt and "lut[(p >>" not in rl_txt, (
+            "Found raw int16 LUT indexing in runtime_loader.py (crashes on CUDA)!"
+        )
+        assert "lut[(p & 0x3).long()]" in rl_txt and "lut[((p >> 6) & 0x3).long()]" in rl_txt, (
+            "Missing .long() cast on Base-3 LUT indexing in runtime_loader.py!"
+        )
+        gh_txt = (STUDIO_ROOT / "tests" / "bench_seed_grow_learn_gpu.py").read_text(encoding="utf-8")
+        assert "--_single-base" in gh_txt, "Missing per-base subprocess isolation (--_single-base) in GPU harness!"
+
         print(
-            "[PASS 10/10] Adversarial Foundation Hardening (K=100/193 C DLL tails, invalid nibble/trit clamping, "
+            "[PASS 10/11] Adversarial Foundation Hardening (K=100/193 C DLL tails, invalid nibble/trit clamping, "
             "runtime CPUID FMV & zero -mavx2 flags, dual-license guard, Omni .thinker routing & tower filtering, "
-            "1-bit seed & frozen shard tamper rejection, lossless .lqs seed verify, power-loss .bak recovery) PASS"
+            "CUDA .long() LUT guard, per-base RSS subprocess guard, 1-bit seed & frozen shard tamper rejection, "
+            "lossless .lqs seed verify, power-loss .bak recovery) PASS"
+        )
+
+        # 11. Autonomous Memory Extraction, Sleep Consolidation, --sleep-only CLI & 2-Tab Studio GUI Inspector
+        from engine.continual_memory import extract_candidate_facts, verify_seed_integrity
+        from engine.runtime_loader import StudioLiveModel
+        from studio_gui import inspect_model_package
+
+        # 11a. Conservative conversational fact extractor (captures statements, ignores questions)
+        assert extract_candidate_facts("What is my favorite radix?") == []
+        assert extract_candidate_facts("Who is Jonathan? Is Base-5 faster than Base-3?") == []
+        assert extract_candidate_facts("/teach ignored = command") == []
+        extracted = extract_candidate_facts(
+            "My name is Jonathan. My favorite radix is Base-5. "
+            "Remember that launch code is ZEBRA-42. I am working on LosslessQuinaryStudio."
+        )
+        extracted_map = {k.lower(): v for k, v in extracted}
+        assert extracted_map.get("user name") == "Jonathan", f"Unexpected extraction: {extracted}"
+        assert extracted_map.get("favorite radix") == "Base-5", f"Unexpected extraction: {extracted}"
+        assert extracted_map.get("launch code") == "ZEBRA-42", f"Unexpected extraction: {extracted}"
+        assert extracted_map.get("current project") == "LosslessQuinaryStudio", f"Unexpected extraction: {extracted}"
+
+        # 11b. Auto-teach deduplication + revision tracking + skip_idx update + portable Sleep Consolidation
+        sleep_mem_dir = pkg_dir / "memory"
+        sleep_mem = ContinualMemoryBridge(sleep_mem_dir)
+        committed_1 = sleep_mem.auto_extract_and_teach(
+            "My name is Jonathan. My favorite radix is Base-5. Remember that launch code is ZEBRA-42."
+        )
+        assert len(committed_1) == 3, f"Expected 3 auto-committed facts, got {committed_1}"
+        committed_dup = sleep_mem.auto_extract_and_teach("My name is Jonathan. Remember that launch code is ZEBRA-42.")
+        assert committed_dup == [], f"Duplicate phrasing should not re-commit: {committed_dup}"
+        pending_before = sleep_mem.unconsolidated_facts()
+        assert len(pending_before) >= 3
+
+        sleep_bank = ParameterGrowthBank(pkg_dir / "growth", base_param_count=reader.total_base_parameters())
+        sleep_sh = sleep_bank.grow_portable_shard(
+            {"model.layers.0.mlp.down_proj": (M, K)},
+            kind="lora_shard",
+            rank=4,
+            name="lucy_sleep_test",
+        )
+        sid_sleep = sleep_sh["shard_id"]
+        step_res = sleep_bank.train_local_plasticity_step(
+            sid_sleep, "model.layers.0.mlp.down_proj", x_vec, base_y, target_y, lr=0.4
+        )
+        assert step_res["status"] == "LOCAL_COMMITTED" and step_res["loss_after"] < step_res["loss_before"], (
+            f"Sleep plasticity did not improve: {step_res}"
+        )
+        for pf in pending_before:
+            assert sleep_mem.mark_fact_consolidated(pf["key"], sid_sleep) is True
+        assert sleep_mem.unconsolidated_facts() == [], "All pending facts should now be marked consolidated"
+
+        # Updating a fact bumps its revision so it automatically re-enters pending-sleep queue!
+        upd_res = sleep_mem.auto_extract_and_teach("Remember that launch code is FALCON-99.")
+        assert len(upd_res) == 1 and upd_res[0]["action"] == "UPDATE"
+        pending_after_upd = [f["key"].lower() for f in sleep_mem.unconsolidated_facts()]
+        assert "launch code" in pending_after_upd
+
+        # Directly execute StudioLiveModel.sleep_consolidate() end-to-end against real pkg_dir & weights_file!
+        class _FakeLiveSleep:
+            pkg_root = pkg_dir
+            weights_path = weights_file
+            cfg = {"base": 5}
+            growth_bank = sleep_bank
+            def _active_trainable_params(self):
+                return ([object()], [sid_sleep])
+            def learn_local(self, prompt_t, target_t, steps=4, lr=0.05):
+                return {"status": "LOCAL_LEARNED", "active_shards": [sid_sleep], "steps": steps}
+            def freeze_active_shards(self):
+                sleep_bank.freeze_shard(sid_sleep)
+                return [sid_sleep]
+            def pack_frozen_shards_to_radix(self, base=5, digits=2):
+                return [sleep_bank.pack_frozen_shard_to_radix(sid_sleep, base=base, digits=digits)]
+
+        live_sleep_res = StudioLiveModel.sleep_consolidate(_FakeLiveSleep(), sleep_mem, force_pack=True)
+        assert live_sleep_res["status"] == "SLEEP_CONSOLIDATED", live_sleep_res
+        assert live_sleep_res["facts_consolidated"] == 1, live_sleep_res
+        assert live_sleep_res["seed_status"] == "SEED_INTACT", live_sleep_res
+        assert live_sleep_res["frozen_shards"] == [sid_sleep], live_sleep_res
+        assert len(live_sleep_res["packed_shards"]) == 1, live_sleep_res
+        assert sleep_mem.unconsolidated_facts() == []
+
+        # Second call with no pending facts must return clean IDLE
+        idle_res = StudioLiveModel.sleep_consolidate(_FakeLiveSleep(), sleep_mem, force_pack=False)
+        assert idle_res["status"] == "IDLE", idle_res
+
+        sleep_mem_reloaded = ContinualMemoryBridge(sleep_mem_dir)
+        assert len(sleep_mem_reloaded.list_sleep_cycles()) == 1
+        assert sleep_mem_reloaded.list_sleep_cycles()[0]["status"] == "SLEEP_CONSOLIDATED"
+        assert verify_seed_integrity(weights_file, expected_sha256=pkg_rec["output_sha256"])["status"] == "SEED_INTACT"
+
+        # 11c. Launcher CLI (--sleep-only, --no-auto-learn), Studio GUI --smoke-test & Zero-Torch Package Inspector
+        proc_help = subprocess.run(
+            [sys.executable, str(pkg_dir / "launch_model.py"), "--help"],
+            capture_output=True, text=True, check=False,
+        )
+        assert proc_help.returncode == 0
+        assert "--sleep-only" in proc_help.stdout and "--no-auto-learn" in proc_help.stdout and "--byte-level" in proc_help.stdout, (
+            f"Missing sleep/auto-learn/byte-level CLI flags in launch_model.py --help:\n{proc_help.stdout}"
+        )
+
+        # 11d. Lucy Byte-Level Language Model (BLM) Invariant & Native ByteLevelTokenizer Guard
+        from engine.runtime_loader import ByteLevelTokenizer, select_model_tokenizer
+
+        btok = ByteLevelTokenizer()
+        assert btok.vocab_size == 256 and btok.is_byte_level is True
+        sample_blm = "Lucy BLM Base-5/Base-3 — UTF-8 café 🚀 0123"
+        b_ids = btok.encode(sample_blm)
+        assert all(0 <= b <= 255 for b in b_ids), f"Byte IDs out of 0..255: {b_ids}"
+        assert b_ids == list(sample_blm.encode("utf-8"))
+        assert btok.decode(b_ids) == sample_blm
+
+        # Auto-selects pure byte-level codec whenever vocab_size <= 256 OR no subword tokenizer exists
+        class _FakeLucyBlmCfg:
+            vocab_size = 256
+            model_type = "lucy_blm"
+            byte_level = True
+
+        empty_blm_dir = tmp / "blm_no_subword"
+        empty_blm_dir.mkdir(parents=True, exist_ok=True)
+        tok_sel, is_blm_sel = select_model_tokenizer(empty_blm_dir, _FakeLucyBlmCfg(), mode="auto")
+        assert is_blm_sel is True and isinstance(tok_sel, ByteLevelTokenizer)
+        tok_forced, is_blm_forced = select_model_tokenizer(pkg_dir / "model_files", None, mode="byte")
+        assert is_blm_forced is True and isinstance(tok_forced, ByteLevelTokenizer)
+
+        # Permanent invariant guard: lucy_r22/ (if sibling in synced suite) MUST remain strictly byte-level (zero BPE/subword!)
+        lucy_sibling = STUDIO_ROOT.parent / "lucy_r22"
+        if lucy_sibling.is_dir():
+            forbidden_subword = ("AutoTokenizer", "tiktoken", "sentencepiece", "ByteLevelBPETokenizer")
+            for lpy in sorted(lucy_sibling.glob("*.py")):
+                ltxt = lpy.read_text(encoding="utf-8", errors="ignore")
+                for bad in forbidden_subword:
+                    assert bad not in ltxt, f"Lucy BLM invariant violated: found {bad!r} in {lpy.name}!"
+
+        # 11e. Permanent Windows default-console Unicode-safety regression guard (both lucy_r22/
+        # and studio_prototype/ itself). Found 2026-12-25 by Claude via REAL EXECUTION, not review:
+        # byte_shortcuts.py --selftest crashed with UnicodeEncodeError on a bare '\u2194' because
+        # Windows' default console codepage is cp1252, not UTF-8, unless the user has run
+        # `chcp 65001` / set PYTHONUTF8=1 first. A second instance (an em-dash in whitebox_fangs.py's
+        # live contradiction-detection message, reachable from the --chat REPL's main print path) was
+        # never exercised by any existing --selftest, so it sat live and untested. A non-ASCII glyph
+        # in a print()/f-string/raise is invisible when reviewed through a UTF-8-rendering tool (like
+        # this one) and only shows up on the real target console -- hence a permanent static scan
+        # instead of relying on re-running every CLI path on a real cp1252 terminal.
+        _non_ascii_re = re.compile(r"[^\x00-\x7f]")
+        _printable_ctx_re = re.compile(r'(?:\bprint\s*\(|\braise\b|f"|f\')')
+        _unicode_scan_roots = [STUDIO_ROOT]
+        if lucy_sibling.is_dir():
+            _unicode_scan_roots.append(lucy_sibling)
+        _unicode_offenders = []
+        for _root in _unicode_scan_roots:
+            for _py in sorted(_root.rglob("*.py")):
+                if "__pycache__" in _py.parts:
+                    continue
+                try:
+                    _lines = _py.read_text(encoding="utf-8", errors="ignore").splitlines()
+                except OSError:
+                    continue
+                for _i, _line in enumerate(_lines, 1):
+                    if _non_ascii_re.search(_line) and _printable_ctx_re.search(_line):
+                        _unicode_offenders.append(f"{_py.relative_to(_root.parent)}:{_i}: {_line.strip()[:100]}")
+        assert not _unicode_offenders, (
+            "Non-ASCII character found in print()/f-string/raise -- will crash on a default "
+            "Windows console (cp1252), invisible when reviewed through a UTF-8 tool:\n"
+            + "\n".join(_unicode_offenders)
+        )
+
+        proc_gui = subprocess.run(
+            [sys.executable, str(STUDIO_ROOT / "studio_gui.py"), "--smoke-test"],
+            capture_output=True, text=True, check=False,
+        )
+        assert proc_gui.returncode == 0 and "STUDIO_PROTOTYPE_SMOKE_PASS" in proc_gui.stdout and "tabs=2" in proc_gui.stdout, (
+            f"studio_gui.py --smoke-test failed:\n{proc_gui.stdout}\n{proc_gui.stderr}"
+        )
+
+        insp = inspect_model_package(pkg_dir)
+        assert insp["valid"] is True and insp["launcher_exists"] is True
+        assert insp["base"] == 5 and insp["sleep_cycle_count"] == 1 and insp["fact_count"] >= 3
+        assert insp["pending_sleep_count"] == 0
+        assert insp["output_sha256"] == pkg_rec["output_sha256"]
+
+        print(
+            "[PASS 11/11] Autonomous Fact Extraction + Sleep Consolidation + Lucy BLM Byte-Level Invariant "
+            "(V=256 raw UTF-8 bytes, zero BPE in lucy_r22/) + Windows cp1252 Unicode-Safety Guard "
+            "(zero non-ASCII in print/f-string/raise across lucy_r22/ + studio_prototype/) "
+            "+ --sleep-only/--byte-level CLI + 2-Tab Studio GUI PASS"
         )
         print("\nALL_STUDIO_PROTOTYPE_TESTS_PASS")
         return 0

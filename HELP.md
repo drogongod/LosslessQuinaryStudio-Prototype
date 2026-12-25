@@ -33,31 +33,37 @@ License: PolyForm Noncommercial License 1.0.0 (see `LICENSE`).
    - **Memory Target:** Select **RAM (CPU)**, **VRAM (GPU)**, or **Hybrid** and set your context length.
    - **RAM Budget:** Enforced at `<= 1024 MB` streaming (default). Click **Convert & Package**.
 
+   - **Tab 2 (`Chat, Memory & Growth`):** Automatically points to your newly exported model package (or browse to any existing Base-5/Base-3 package) with zero PyTorch loaded at startup. Inspect seed SHA-256, Base vs. Grown parameters, verified memories, and sleep cycles, add memories directly (`skip_idx` guarded), or click **Launch Live Chat**, **Run Sleep Consolidation**, and **Verify Base-5/3 Seed**.
+
 ---
 
-## 3. CLI Flags, Live Chat, Parameter Growth & Lucy Local Learning
+## 3. CLI Flags, Live Chat, Parameter Growth & Autonomous Sleep Consolidation
 
 - **GUI headless smoke test (no window):**
   ```bash
   python studio_gui.py --smoke-test
   ```
-- **Run full 9-stage verification test suite** (streaming <=1 GB RSS, lossless exact, monotonic packed L2, C DLL oracle, Base-5/Base-3 `--verify-seed`, parameter growth + Lucy local learning + frozen seal + radix consolidation + cross-restart session continuity + GPU proof harness CLI):
+- **Run full 11-stage verification test suite** (streaming <=1 GB RSS, lossless exact, monotonic packed L2, C DLL oracle, Base-5/Base-3 `--verify-seed`, parameter growth + Lucy local learning + frozen seal + radix consolidation + cross-restart session continuity + adversarial foundation guards + autonomous fact extraction, Sleep Consolidation & 2-tab GUI inspector):
   ```bash
   python tests/test_studio_prototype.py
   ```
 - **Run real RTX 4090 end-to-end Seed → Grow → Local-Learn → Pack → Restart proof (Base-5 & Base-3):**
   ```bash
-  python tests/bench_seed_grow_learn_gpu.py --model "D:\models\Qwen2.5-3B-Instruct" --out "D:\work\seed_proof" --bases 5 3
+  python tests/bench_seed_grow_learn_gpu.py --model "D:\models\Qwen2.5-3B-Instruct" --bases 5,3
   ```
-- **Inspect, verify, or chat with an exported model package:**
+- **Inspect, verify, sleep-consolidate, or chat with an exported model package:**
   ```bash
   python <package_dir>/launch_model.py --info
   python <package_dir>/launch_model.py --verify-seed
+  python <package_dir>/launch_model.py --device hybrid --sleep-only
+  python <package_dir>/launch_model.py --device hybrid --byte-level
   python <package_dir>/launch_model.py --device hybrid --context-len 4096
   python <package_dir>/launch_model.py --device hybrid --lucy-dir /path/to/lucy_r22
   ```
-- **Live Chat Slash Commands (inside `launch_model.py`):**
-  - **Automatic Continuity:** Every conversation turn is saved atomically to `memory/session_history.json` and restored automatically on next launch (pass `--fresh-session` or `/reset` to clear turns without erasing taught facts or grown parameters).
+- **Byte-Level Language Model (BLM) Mode & Lucy Invariant:** Lucy (`lucy_r22/`) is strictly a **byte-level language model (`V=256` raw UTF-8 bytes, zero BPE/subword)**. `StudioLiveModel` automatically selects pure `ByteLevelTokenizer` whenever `vocab_size <= 256` or no subword tokenizer files exist in `model_files/`, or explicitly via `--byte-level`.
+- **Live Chat Slash Commands & Autonomous Learning (inside `launch_model.py`):**
+  - **Automatic Continuity & Auto-Memory:** Every conversation turn is saved atomically to `memory/session_history.json` and restored automatically on next launch (pass `--fresh-session` or `/reset` to clear turns without erasing taught facts or grown parameters). Natural personal/project statements (e.g., *"My name is ..."*, *"Remember that ..."*) are automatically captured into verified continual memory with Lucy-R22's `skip_idx` rollback guard, and unconsolidated memories automatically run Sleep Consolidation on clean `/quit` (opt-out with `--no-auto-learn`).
+  - `/sleep [pack]` — Run an Autonomous Sleep Consolidation cycle now (Lucy backprop-free local plasticity on pending facts → freeze mature shards → pack natively to Base-5/Base-3 `.lqg.pt` → verify Base-5/Base-3 seed SHA-256 → log to `memory/sleep_log.json`).
   - `/grow [rank=8] [layers=mlp|attn|all|top4] [kind=lora|neurons] [neurons=32] [name=exp1]` — Dynamically grow brand-new trainable parameters onto the frozen Base-3/Base-5 core (`0.00e+00` perturbation at birth!).
   - `/freeze` — Seal active growth shard(s) with a SHA-256 hash so future learning stacks new shards without forgetting.
   - `/pack-shards [base=5|3] [digits=2]` — Compress frozen FP32 growth shards natively into compact Base-5 (4-bit) or Base-3 (2-bit) packed shards (`.lqg.pt`) so growth stays compact across restarts.
