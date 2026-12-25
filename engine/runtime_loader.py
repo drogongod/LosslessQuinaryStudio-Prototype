@@ -1251,6 +1251,16 @@ class StudioLiveModel:
             for prefix in ("thinker.", "language_model."):
                 if raw_mod_path.startswith(prefix):
                     candidates.append(raw_mod_path[len(prefix):])
+            # Some transformers versions nest the thinker's text decoder one level deeper
+            # (thinker.model.layers/.norm/.embed_tokens -> thinker.model.language_model.*)
+            # than the flat state_dict-style keys saved at conversion time expect. Confirmed
+            # via real execution on an RTX 4090 against a real packaged Qwen2.5-Omni-3B: this
+            # silently left 1441/1442 thinker parameters on the meta device (everything except
+            # lm_head, which sits directly on thinker and isn't under .model at all), while
+            # resolution "succeeded" often enough elsewhere (e.g. talker.*) that nothing raised.
+            for cand in list(candidates):
+                if ".model." in cand and ".model.language_model." not in cand:
+                    candidates.append(cand.replace(".model.", ".model.language_model.", 1))
             for cand in candidates:
                 try:
                     _get_submodule(model, cand)
@@ -1296,25 +1306,24 @@ class StudioLiveModel:
                 tensor = tensor.to(dtype=torch.bfloat16 if self.primary_device.type == "cuda" else torch.float32)
             tensor = tensor.to(self.primary_device)
 
+            # This used to carry its own separate, slightly different candidate-path logic
+            # than _resolve_mod_path's (above), which meant the .language_model. nesting fix
+            # applied to packed tensors never reached non-packed ones (embeddings, norms,
+            # lm_head). Confirmed via real execution: that gap silently left embed_tokens and
+            # the final norm on the meta device even after the packed-layer fix. Route both
+            # through the same resolver so they can't drift apart again.
             resolved = None
-            for cand_name in (
-                name,
-                name[len("thinker."):] if name.startswith("thinker.") else "",
-                name[len("language_model."):] if name.startswith("language_model.") else "",
-            ):
-                if not cand_name:
-                    continue
-                parts = cand_name.split(".")
+            mod_path_raw, attr = name.rsplit(".", 1) if "." in name else ("", name)
+            cand_mod_path = _resolve_mod_path(mod_path_raw) if mod_path_raw else ""
+            if cand_mod_path is not None:
                 try:
-                    parent = _get_submodule(model, ".".join(parts[:-1])) if len(parts) > 1 else model
-                    attr = parts[-1]
+                    parent = _get_submodule(model, cand_mod_path) if cand_mod_path else model
                     if (hasattr(parent, "_parameters") and attr in parent._parameters) or (
                         hasattr(parent, "_buffers") and attr in parent._buffers
                     ):
                         resolved = (parent, attr)
-                        break
                 except AttributeError:
-                    continue
+                    pass
             if resolved is None:
                 continue
             parent, attr = resolved
