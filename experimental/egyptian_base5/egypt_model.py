@@ -5,10 +5,39 @@ import os,sys,glob,json,time,shutil,hashlib,ctypes as C,numpy as np
 THREADS=min(24,os.cpu_count() or 1); HERE=os.path.dirname(os.path.abspath(__file__)); EXT='.dll' if os.name=='nt' else '.so'
 L=C.CDLL(HERE+'/egypt_model'+EXT); L.egypt5t_begin()
 P=C.c_void_p; I=C.c_int32; p=lambda a:a.ctypes.data_as(P).value
-class Mat(C.Structure): _fields_=[(n,P) for n in 'blocks top spill deep spillat deepat base low'.split()]+[(n,I) for n in 'M K S C'.split()]
+class Mat(C.Structure): _fields_=[(n,P) for n in 'blocks top spill deep spillat deepat base low'.split()]+[(n,I) for n in 'M K S C'.split()]+[('card',P),('there',C.c_int64)]
 class NormW(C.Structure): _fields_=[('sig',P),('down',P),('top',I),('n',I)]
 class Layer(C.Structure): _fields_=[(n,Mat) for n in 'q k v o gate up down'.split()]+[(n,NormW) for n in 'n1 n2 qn kn vn after1 after2'.split()]+[(n,I) for n in 'kv dim kind window shrink shrinkdown'.split()]
 class Model(C.Structure): _fields_=[('layer',P),('embed',Mat),('head',Mat),('last',NormW)]+[(n,I) for n in 'layers heads hidden inner vocab maxlen threads gelu'.split()]+[(n,I*2) for n in 'theta span turning'.split()]+[(n,I) for n in 'rootscale cap wordscale spare'.split()]+[('eps',C.c_int64),('pos',I),('spare2',I)]+[(n,P) for n in 'curve angle step kc vc ke ve'.split()]+[('scale',C.c_int64*2),('word',C.c_int64),('cap2',C.c_int64),('work',P)]
+class Card:
+    """The optional graphics card engine (egypt_card.cu). It gives the same whole numbers as the processor."""
+    SPARE=400*2**20                                          # left free for the screen and other programs
+    def __init__(s,rows,K,want):
+        s.on=False; s.held=[]; s.why=''; f=HERE+'/egypt_card'+EXT
+        if not os.path.exists(f): s.why='the graphics card engine is not built'; return
+        try: s.L=C.CDLL(f)
+        except OSError: s.why='the graphics card engine could not start'; return
+        s.L.card_free.restype=C.c_int64; s.L.card_load.restype=P; s.L.card_load.argtypes=[P,I]+[P]*7; s.L.card_drop.argtypes=[P]; s.L.card_error.restype=C.c_char_p
+        if s.L.card_open(C.c_int64(rows),K,C.c_int64(want),C.c_int64(s.SPARE)): s.L.card_close(); s.why='no usable NVIDIA graphics card, or its memory is full'; return
+        s.on=True; L.egypt5t_card(C.cast(s.L.card_begin,P),C.cast(s.L.card_end,P))
+    def load(s,t,size):
+        """Copy one table to the card, or as many of its strips as there is room for; the rest stays with the processor. Returns the share on the card."""
+        if not s.on: return 0
+        whole=t; n=min(t.S,max(0,s.L.card_free()-2**16)*t.S*100//(size*102)); n=n if n==t.S else n//32*32
+        if n<=0: return 0
+        t=Mat.from_buffer_copy(whole); t.S=n; t.M=min(t.M,n*32)
+        cols=1024                                            # big tables: few long jobs; small ones: enough short jobs to keep the card busy
+        while cols>128 and t.S*((t.K+cols-1)//cols)<1800: cols//=2
+        jobs=t.S*((t.K+cols-1)//cols); word=np.empty(jobs+1,np.int64); at=np.empty(jobs+1,np.int64); L.egypt5t_lay(C.byref(t),cols,None,None,None,P(p(word)),None,None,P(p(at)))
+        body=np.empty(t.S*t.K*40,np.uint8); top=np.empty(t.S*(t.K//64),np.uint8); more=np.zeros(int(word[-1])+1,np.uint32); far=np.zeros(int(at[-1])+1,np.uint16); ex=np.zeros(len(far),np.uint8)
+        a=[P(p(x)) for x in (body,top,more,word,far,ex,at)]; L.egypt5t_lay(C.byref(t),cols,*a); t.card=s.L.card_load(C.cast(C.byref(t),P),cols,*a)
+        if not t.card: return 0
+        s.held.append(t.card); whole.card=t.card; whole.there=n; return n/whole.S
+    def close(s):
+        if not s.on: return
+        L.egypt5t_card(None,None); s.on=False
+        for h in s.held: s.L.card_drop(h)
+        s.L.card_close()
 def full_speed(on=True):
     """Windows 11 parks windowless programs on the slow power-saving cores. Ask it not to, for this program only."""
     if os.name!='nt': return
@@ -62,14 +91,17 @@ def needed(D):
     T=[D['pre']+'embed_tokens.weight']+[q(i,x)+'.weight' for i in L for x in tab if not (x==a+'v_proj' and g and D['layers'][i][2])]
     return T,[D['pre']+'norm.weight']+[q(i,x)+'.weight' for i in L for x in nor]+[q(i,'layer_scalar') for i in L if g]
 class Egypt:
-    def __init__(s,folder,maxlen=512,threads=8):
+    def __init__(s,folder,maxlen=512,threads=8,card=False):
         if not os.path.exists(folder+'/'+NAME): raise SystemExit('this folder holds no converted model: '+folder)
         s.head,s.parts=read(folder+'/'+NAME); D=design(json.load(open(folder+'/config.json'))); c=D['c']; s.cfg=c; s.keep=[]; s.bytes=0; s.weights=0; done={}; q='self_attn.'
+        sh=[v for v in s.head['shapes'].values() if len(v)==3]; most=max(v[2] for v in sh); s.card=None; s.on_card=0
+        if card: s.card=Card(max(max(v[0] for v in sh),2*c['intermediate_size'],3*max(kv*d for kv,d,_,_ in D['layers']),*[c['num_attention_heads']*d+2*kv*d for kv,d,_,_ in D['layers']])+1024,most,int(sum(s.parts[n+'|'+k].nbytes for n in s.head['shapes'] if n+'|blocks' in s.parts for k in KEYS)*1.03)+2**17*len(sh))
         def hold(a): s.keep.append(a); return p(a)
         def mat(n):
             n=s.head['same'].get(n,n)
             if n not in done:
-                a={k:s.parts[n+'|'+k] for k in KEYS}; M,k,_=s.head['shapes'][n]; s.weights+=M*k; s.bytes+=sum(v.nbytes for v in a.values()); s.keep.append(a); done[n]=table(a,M,k)
+                a={k:s.parts[n+'|'+k] for k in KEYS}; M,k,_=s.head['shapes'][n]; s.weights+=M*k; s.bytes+=sum(v.nbytes for v in a.values()); s.keep.append(a); t=done[n]=table(a,M,k); size=sum(v.nbytes for v in a.values())
+                if s.card: s.on_card+=int(size*s.card.load(t,size))
             return done[n]
         def norm(n,size=0):
             if n is None:
@@ -89,8 +121,15 @@ class Egypt:
         s.m=Model(C.cast(A,P),E,H,norm(D['pre']+'norm.weight'),len(D['layers']),c['num_attention_heads'],c['hidden_size'],c['intermediate_size'],E.M,maxlen,threads,g,pair('theta'),pair('span'),pair('turning'),1-g,D.get('cap',0),g,0,round(c['rms_norm_eps']*2**64))
         e=L.egypt_start(C.byref(s.m)); assert e==0,('unsupported shape',e)
         s.out=np.empty(E.M,np.int64)
+        if s.on_card and s.on_card>.99*s.bytes: s.m.threads=min(threads,8)       # everything fits on the card: more threads only add heat
+    def where(s):
+        """Where the weights are, in words."""
+        if not s.card: return 'Runs on the processor.'
+        if not s.on_card: return f'Runs on the processor: {s.card.why or "no room on the graphics card"}.'
+        return 'Runs on the graphics card.' if s.on_card>.99*s.bytes else f'Runs on the graphics card ({s.on_card/1e9:.1f} of {s.bytes/1e9:.1f} GB); the processor does the rest at the same time.'
     def close(s):
         if s.m: L.egypt_stop(C.byref(s.m)); s.m=None
+        if s.card: s.card.close()
     def reset(s): L.egypt_reset(C.byref(s.m))
     def step(s,w,scores=True):
         if L.egypt_step(C.byref(s.m),int(w),P(p(s.out)) if scores else None): raise RuntimeError('out of room')
@@ -103,6 +142,11 @@ class Egypt:
             w=int(s.step(w).argmax())
             if w in stop: return
             yield w
+def launchers(folder):
+    """Two files to double-click in the model's folder: one for each engine. Same answers from both."""
+    if os.name!='nt': return
+    for name,flag in (('Chat on the processor','--cpu'),('Chat on the graphics card','--card')):
+        with open(folder+'/'+name+'.bat','w',encoding='utf-8',newline='\r\n') as f: f.write(f'@echo off\nchcp 65001 >nul\ntitle {name}\n"{sys.executable}" "{HERE}{os.sep}egypt_chat.py" "%~dp0." {flag}\npause\n')
 def convert(src,dst,log=print):
     """Lossless: every number is unpacked again from the finished file and compared with the original before this says it worked.
     Works part by part, so a model larger than the free memory can be converted. Parts the engine does not run (pictures, sound) are kept exactly too."""
@@ -144,6 +188,7 @@ def convert(src,dst,log=print):
     log('Checking every number against the original...'); check(t); os.replace(t,dst+'/'+NAME)
     for f in os.listdir(src):
         if os.path.isfile(src+'/'+f) and (f.endswith(('.json','.jinja','.model','.txt')) or f.upper().startswith('LICENSE')) and not f.endswith('.index.json'): shutil.copy2(src+'/'+f,dst)
+    launchers(dst)
     a=sum(os.path.getsize(f) for f in glob.glob(src+'/*.safetensors')); b=os.path.getsize(dst+'/'+NAME); log(f'Done. {a/1e9:.2f} GB became {b/1e9:.2f} GB ({b/a*100:.0f}%). Every weight matches the original exactly.'); return b
 def check(path):
     h,a=read(path)
@@ -156,4 +201,5 @@ def check(path):
 if __name__=='__main__':
     if len(sys.argv)==4 and sys.argv[1]=='convert': convert(sys.argv[2],sys.argv[3])
     elif len(sys.argv)==3 and sys.argv[1]=='check': print('PASS',check(sys.argv[2]+'/'+NAME),'parts match the original exactly')
-    else: print('egypt_model.py convert MODEL_FOLDER NEW_FOLDER | egypt_model.py check FOLDER')
+    elif len(sys.argv)==3 and sys.argv[1]=='launchers': launchers(sys.argv[2]); print('ok')
+    else: print('egypt_model.py launchers FOLDER | egypt_model.py convert MODEL_FOLDER NEW_FOLDER | egypt_model.py check FOLDER')

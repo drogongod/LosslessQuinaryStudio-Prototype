@@ -41,7 +41,7 @@
 #define LO(v) _mm256_castsi256_si128(v)
 #define HI(v) _mm256_extracti128_si256(v, 1)
 typedef __int128 i128; typedef unsigned __int128 u128; typedef int64_t i64;
-typedef struct { const uint8_t *blocks, *top, *spill, *deep; const i64 *spillat, *deepat; const int16_t *base, *low; int32_t M, K, S, C; } Mat;
+typedef struct { const uint8_t *blocks, *top, *spill, *deep; const i64 *spillat, *deepat; const int16_t *base, *low; int32_t M, K, S, C; void *card; i64 there; } Mat;   /* card: copy of the first `there` strips on the graphics card, or NULL */
 
 /* halve one, double the other, keep the rows that count */
 EXPORT __attribute__((noinline)) i64 eg_mul(i64 a, i64 b) {
@@ -75,7 +75,7 @@ static void put(uint8_t *s, i64 *bit, uint32_t v, uint32_t mask) { for (; mask; 
    Returns 0, 1 = infinity or not-a-number found, 2 = weights too far apart in size to run safely. */
 EXPORT int egypt5t_pack(const uint16_t *w, int M, int k, uint8_t *blocks, uint8_t *top, uint8_t *spill, uint8_t *deep, i64 *spillat, i64 *deepat, int16_t *base, int16_t *low) {
     int K = (k + 127) & ~127, S = (M + ROWS - 1) / ROWS, C = (K + TC - 1) / TC, G = K / TG, bad = 0;
-    #pragma omp parallel for schedule(dynamic, 1)
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(omp_get_num_procs())
     for (int s = 0; s < S; s++) {
         uint8_t *tp = top + (size_t)s * G; i64 r0 = (i64)s * ROWS;
         if (!blocks) {
@@ -135,7 +135,7 @@ static inline void column(const Mat *m, i64 s, int j, const uint8_t *sp, i64 *bi
     }
 }
 EXPORT void egypt5t_unpack(const Mat *m, uint16_t *w, int k) {
-    #pragma omp parallel for schedule(dynamic, 1)
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(omp_get_num_procs())
     for (int s = 0; s < m->S; s++) for (int c = 0; c < m->C; c++) {
         i64 at = (i64)s * m->C + c, bit = 0; const uint8_t *sp = m->spill + m->spillat[at], *dp = m->deep + m->deepat[at];
         for (int j = c * TC; j < m->K && j < (c + 1) * TC; j++) {
@@ -151,6 +151,43 @@ static void egypt5t_word(const Mat *m, int row, uint16_t *o) {
         i64 at = eg_mul(s, m->C) + c, bit = 0; const uint8_t *sp = m->spill + m->spillat[at], *dp = m->deep + m->deepat[at];
         for (int j = c << 10; j < m->K && j < (c + 1) << 10; j++) { uint16_t t[ROWS]; column(m, s, j, sp, &bit, &dp, t); o[j] = t[row & 31]; }
     }
+}
+
+/* The same codes in the order a graphics card likes (egypt_card.cu). A job is cols columns of one strip; jobs run down the strips first.
+   body: for 16 columns, 16 code bytes per row (32 rows), then 32 shift bits per row. stream: the further shift bits. Each row reads its own,
+   32 bits at a time, whenever it holds fewer than 24 before a step of 8 columns; rows that need some take the next words in row order.
+   list and size: weights outside the window: row (5 bits) and column (10), and exponent. top follows the jobs too.
+   Call with body = NULL first: fills wordat and listat (jobs + 1 entries each). */
+EXPORT void egypt5t_lay(const Mat *m, int cols, uint8_t *body, uint8_t *top, uint32_t *stream, i64 *wordat, uint16_t *list, uint8_t *size, i64 *listat) {
+    int J = (m->K + cols - 1) / cols; i64 jobs = (i64)J * m->S;
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(omp_get_num_procs())
+    for (int s = 0; s < m->S; s++) for (int c = 0; c < m->C; c++) {
+        i64 at = (i64)s * m->C + c, bit = 0; const uint8_t *sp = m->spill + m->spillat[at], *dp = m->deep + m->deepat[at];
+        for (int o = c * TC; o < m->K && o < (c + 1) * TC; o += cols) {
+            int w = m->K - o < cols ? m->K - o : cols; i64 job = (i64)(o / cols) * m->S + s; uint64_t own[ROWS][50] = {{0}}; int len[ROWS] = {0}; uint8_t use[TC / 8][ROWS] = {{0}}; i64 nl = 0;
+            uint8_t *b = body ? body + ((size_t)o * m->S + (size_t)s * w) * TB : 0; uint16_t *l = list ? list + listat[job] : 0; uint8_t *z8 = list ? size + listat[job] : 0;
+            if (body) memcpy(top + ((size_t)o * m->S + (size_t)s * w) / 128 * 2, m->top + ((size_t)s * m->K + o) / TG, (size_t)w / TG);
+            for (int j = 0; j < w; j++) {
+                const uint8_t *k = m->blocks + ((size_t)s * m->K + o + j) * TB; uint32_t p[2]; memcpy(p, k + 32, 8); Planes q = planes(p[0], p[1], sp, &bit);
+                for (int r = 0; r < ROWS; r++) {
+                    int y = (int)(((p[0] >> r) & 1) | ((p[1] >> r) & 1) << 1), sh = (int)(((q.s0 >> r) & 1) | ((q.s1 >> r) & 1) << 1 | ((q.s2 >> r) & 1) << 2);
+                    if (y == 3) {                              /* 2 -> 0, 3 -> 1, 7 -> 2, 0 -> 3, 1 -> 3 and one bit more */
+                        uint64_t v = sh == 7 ? 2 : sh > 1 ? (uint64_t)sh - 2 : 3 + 4 * (uint64_t)sh; int n = sh > 1 ? 2 : 3, i = len[r] >> 6, z = len[r] & 63;
+                        own[r][i] |= v << z; if (z + n > 64) own[r][i + 1] |= v >> (64 - z); len[r] += n; use[j >> 3][r] = (uint8_t)(use[j >> 3][r] + n);
+                    }
+                    if ((q.esc >> r) & 1) { int ex = *dp++; if (l) { l[nl] = (uint16_t)(r | j << 5); z8[nl] = (uint8_t)ex; } nl++; }
+                    if (b) { uint8_t *g = b + (j >> 4) * 16 * TB; g[r * 16 + (j & 15)] = k[r]; uint32_t t = 0; if (j & 15) memcpy(&t, g + 512 + r * 4, 4); t |= (uint32_t)y << (2 * (j & 15)); memcpy(g + 512 + r * 4, &t, 4); }
+                }
+            }
+            int have[ROWS] = {0}, fed[ROWS] = {0}; i64 n = 0; uint32_t *out = stream ? stream + wordat[job] : 0;
+            for (int g = 0; g < w >> 3; g++) for (int r = 0; r < ROWS; r++) {
+                if (have[r] < 24) { if (out) out[n] = (uint32_t)(own[r][fed[r] >> 6] >> (fed[r] & 63)); n++; fed[r] += 32; have[r] += 32; }
+                have[r] -= use[g][r];
+            }
+            if (!body) { wordat[job + 1] = n; listat[job + 1] = nl; }
+        }
+    }
+    if (!body) { wordat[0] = listat[0] = 0; for (i64 i = 0; i < jobs; i++) { wordat[i + 1] += wordat[i]; listat[i + 1] += listat[i]; } }
 }
 
 /* ---------- running math: table, doubling, adding, subtracting ONLY ---------- */
@@ -283,7 +320,7 @@ static void do_total(void *a, int j) {                         /* add up the chu
         for (int r = 0; r < ROWS && (s << 5) + r < w->M; r++) { i128 t = 0; for (int c = 0; c < C; c++) t += p[(c << 5) + r]; y[(s << 5) + r] = sh <= 0 ? (i64)(t << -sh) : sh > 126 ? 0 : (i64)((t + ((i128)1 << (sh - 1))) >> sh); }
     }
 }
-static void run(const Mat *const *m, i64 *const *y, int n, const int16_t *q, int e) {
+static void run_here(const Mat *const *m, i64 *const *y, int n, const int16_t *q, int e) {
     static Table *T; static i128 *part; static size_t hT, hp;  /* scratch space is kept and reused */
     Work w = {m, y, q, n, e, m[0]->K, m[0]->C, {0}, 0, 0}; int jobs = 0, sums = 0;
     for (int i = 0; i < n; i++) { w.first[i] = jobs; jobs += (int)eg_mul(m[i]->S, w.C); sums += (m[i]->S + 31) >> 5; }
@@ -291,6 +328,42 @@ static void run(const Mat *const *m, i64 *const *y, int n, const int16_t *q, int
     if (nT > hT) { _mm_free(T); T = _mm_malloc(nT, 4096); hT = nT; }
     if (np > hp) { _mm_free(part); part = _mm_malloc(np, 4096); hp = np; }
     w.T = T; w.part = part; share(do_table, &w, w.K >> 7); share(do_chunk, &w, jobs); share(do_total, &w, sums);
+}
+/* ---- optional helper: a graphics card (egypt_card.cu) returns the same exact totals. a + b x 2^32, and far in four parts of 32 bits. */
+typedef struct { const uint64_t *a; const i64 *b; const uint64_t *far; } CardOut;
+static void (*card_begin)(int, void *const *, const int16_t *, int); static const CardOut *(*card_end)(void);
+EXPORT void egypt5t_card(void *begin, void *end) { memcpy(&card_begin, &begin, sizeof begin); memcpy(&card_end, &end, sizeof end); }
+EXPORT int egypt5t_card_on(void) { return card_begin != 0; }
+typedef struct { const Mat *const *m; i64 *const *y; const CardOut *r; int e; } Back;
+static void do_back(void *a, int j) {                          /* round the totals of 32 strips, as in do_total */
+    const Back *k = a; int i = 0; while (j >= (k->m[i]->S + 31) >> 5) j -= (k->m[i++]->S + 31) >> 5;
+    const Mat *w = k->m[i]; const CardOut *r = k->r + i; i64 *y = k->y[i];
+    for (int s = j << 5; s < w->S && s < (j + 1) << 5; s++) {
+        int up = w->base[s] - w->low[s], sh = 134 - w->low[s] - k->e - 32;
+        for (int x = s << 5; x < (s + 1) << 5 && x < w->M; x++) {
+            i128 t = (((i128)r->b[x] << 32) + r->a[x]) << up;
+            if (r->far) { const uint64_t *f = r->far + ((size_t)x << 2); t += (i128)(((u128)f[3] << 96) + ((u128)f[2] << 64) + ((u128)f[1] << 32) + f[0]); }
+            y[x] = sh <= 0 ? (i64)(t << -sh) : sh > 126 ? 0 : (i64)((t + ((i128)1 << (sh - 1))) >> sh);
+        }
+    }
+}
+static void run(const Mat *const *m, i64 *const *y, int n, const int16_t *q, int e) {
+    Mat part[16]; const Mat *here[8], *there[8]; i64 *yh[8], *yt[8]; void *h[8]; int a = 0, b = 0, p = 0, sums = 0;
+    for (int i = 0; i < n; i++) {
+        const Mat *w = m[i]; int s = (int)w->there;
+        if (!card_begin || !w->card) { here[a] = w; yh[a++] = y[i]; continue; }
+        h[b] = w->card; yt[b] = y[i]; sums += (s + 31) >> 5;
+        if (s == w->S) { there[b++] = w; continue; }
+        Mat *t = part + p++, *r = part + p++; *t = *w; t->S = s; t->M = s << 5; there[b++] = t;          /* the card's strips, and the rest for the processor */
+        i64 skip = eg_mul(s, w->K), first = eg_mul(s, w->C); *r = *w; r->S -= s; r->M -= s << 5; r->blocks += (skip << 5) + (skip << 3); r->top += skip >> 6; r->spillat += first; r->deepat += first; r->base += s; r->low += s;
+        here[a] = r; yh[a++] = y[i] + ((i64)s << 5);
+    }
+    if (b) card_begin(b, h, q, m[0]->K);
+    if (a) run_here(here, yh, a, q, e);                        /* tables that did not fit on the card, at the same time */
+    if (!b) return;
+    const CardOut *r = card_end();
+    if (!r) { card_begin = 0; run_here(there, yt, b, q, e); return; }          /* the card failed: the processor takes over from here */
+    Back k = {there, yt, r, e}; share(do_back, &k, sums);
 }
 /* deliberately ORDINARY math: exists only so the test can prove its multiply detector works */
 EXPORT __attribute__((noinline)) i64 ordinary_row(const int16_t *w, const int8_t *x, int K) { i64 s = 0; for (int i = 0; i < K; i++) s += (i64)w[i] * x[i]; return s; }

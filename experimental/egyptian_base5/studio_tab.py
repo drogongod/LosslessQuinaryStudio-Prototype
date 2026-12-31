@@ -12,10 +12,13 @@ class EgyptTab:
             ttk.Label(a,text=t,width=22).grid(row=r,column=0,sticky=tk.W); ttk.Entry(a,textvariable=v).grid(row=r,column=1,sticky=tk.EW,pady=2); ttk.Button(a,text='Browse...',command=lambda v=v:s.pick(v)).grid(row=r,column=2,padx=4)
         s.go=ttk.Button(a,text='Convert and check every weight',command=s.convert); s.go.grid(row=2,column=1,sticky=tk.W,pady=4)
         ttk.Label(a,text='Takes Qwen3- and Gemma-4-type models stored as BF16. Result is about 57 to 68% of the original size.').grid(row=3,column=0,columnspan=3,sticky=tk.W)
-        b=ttk.LabelFrame(parent,text=' Chat: runs straight from the base-5 file, whole-number math only, no graphics card ',padding=8); b.pack(fill=tk.BOTH,expand=True,pady=6)
+        b=ttk.LabelFrame(parent,text=' Chat: runs straight from the base-5 file, whole-number math only ',padding=8); b.pack(fill=tk.BOTH,expand=True,pady=6)
         f=ttk.Frame(b); f.pack(fill=tk.X); ttk.Label(f,text='Converted folder',width=22).pack(side=tk.LEFT); ttk.Entry(f,textvariable=s.model).pack(side=tk.LEFT,fill=tk.X,expand=True)
         ttk.Button(f,text='Browse...',command=lambda:s.pick(s.model)).pack(side=tk.LEFT,padx=4); s.load=ttk.Button(f,text='Load',command=s.toggle); s.load.pack(side=tk.LEFT)
         f=ttk.Frame(b); f.pack(fill=tk.X,side=tk.BOTTOM); s.say=ttk.Entry(f); s.say.pack(side=tk.LEFT,fill=tk.X,expand=True); s.say.bind('<Return>',lambda e:s.send()); s.btn=ttk.Button(f,text='Send',command=s.send,state=tk.DISABLED); s.btn.pack(side=tk.LEFT,padx=4)
+        f=ttk.Frame(b); f.pack(fill=tk.X); s.where=tk.StringVar(value='--cpu'); ttk.Label(f,text='Run it on',width=22).pack(side=tk.LEFT)
+        for t,v in (('Processor','--cpu'),('Graphics card (NVIDIA)','--card')): ttk.Radiobutton(f,text=t,variable=s.where,value=v,command=s.switch).pack(side=tk.LEFT,padx=(0,12))
+        ttk.Label(f,text='Same answers from both.').pack(side=tk.LEFT)
         s.log=tk.Text(b,height=12,wrap=tk.WORD,state=tk.DISABLED,font=('Segoe UI',10)); s.log.pack(fill=tk.BOTH,expand=True,pady=6)
         parent.bind('<Destroy>',lambda e:e.widget is parent and s.stop()); s.tick()
     def pick(s,v):
@@ -36,11 +39,14 @@ class EgyptTab:
         if s.job or not s.ready(): return
         if not s.src.get() or not s.dst.get(): return s.put('Choose both folders first.\n')
         s.go.config(state=tk.DISABLED); s.job=s.start([HERE+'/egypt_model.py','convert',s.src.get(),s.dst.get()],'job')
+    def switch(s):
+        if s.chat: s.put('Close the model and load it again to switch.\n')
     def toggle(s):
         if s.chat: return s.stop()
         if not s.ready(): return
         if not os.path.exists(s.model.get()+'/model.egypt5'): return s.put('That folder has no model.egypt5 file. Convert a model first.\n')
-        s.put('Loading...\n'); s.load.config(text='Close'); s.chat=s.start([HERE+'/egypt_chat.py',s.model.get(),'--pipe'],'chat',True)
+        if s.where.get()=='--card' and not os.path.exists(HERE+'/egypt_card'+('.dll' if os.name=='nt' else '.so')): return s.put('The graphics card engine is not built yet. Run build_native_dlls.bat once (it needs the NVIDIA CUDA toolkit), or choose Processor.\n')
+        s.put('Loading...\n'); s.load.config(text='Close'); s.chat=s.start([HERE+'/egypt_chat.py',s.model.get(),'--pipe',s.where.get()],'chat',True)
     def stop(s):
         if s.chat: s.chat.kill()
         s.chat=None; s.busy=False

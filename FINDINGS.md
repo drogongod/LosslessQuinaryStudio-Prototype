@@ -182,6 +182,24 @@ New in whole-number math: the GELU curve, two kinds of attention layer (with and
 
 What the bigger model shook out: conversion now goes part by part, so a model larger than free memory can be converted; the compiler had slipped a multiply into the start-up code, caught by the check on the built file.
 
+## On the graphics card (2026-12-31)
+
+`egypt_card.cu` does the weight math on an NVIDIA card, still by table look-up, doubling and adding. RTX 4090 Laptop (16 GB), i9-13980HX. All MEASURED.
+
+| Exact model | Size | Processor | Graphics card |
+|---|---|---|---|
+| Qwen3-1.7B | 2.32 GB | 12.7 word-pieces/s | **37.6 to 42.4** |
+| Gemma 4 12B | 16.02 GB used | 1.95 | **6.7 to 7.3** (15.0 GB on the card, the rest on the processor) |
+
+- **Same whole numbers.** 0 of 9,116,160 scores differ for Qwen (60 words) and 0 of 3,932,160 for Gemma (15 words). The processor engine itself still gives 0 of 2,886,784 different from its first version.
+- **What limits it:** the weight math reads 280 GB/s on a large table. Each hand-over to the card costs about 0.07 to 0.1 ms, and a word needs four per layer. Norms and attention still run on the processor.
+- **The order of the codes matters.** In the file's order the card reached only 100 GB/s, because threads kept counting bits to find their own. Giving each row its own stream of shift bits (same codes, about the same size, rearranged while loading) made it 2.7 times faster. Sharing columns between neighbouring teams made almost no difference.
+- **Compilers "correct" Egyptian math too.** The card compiler turned repeated adding into multiplies; the test caught it in the compiled code and the source now prevents it. The chip reaches its plain adder and shifter through an instruction *named* IMAD; the test checks that each of those is only a move, an add or a doubling.
+- `OMP_NUM_THREADS=1` on the machine had also slowed packing and checking to one core. The C code now asks for all cores itself.
+- One block of card memory for all tables instead of one each saved about 0.3 GB on Gemma: the driver rounds every piece up to 2 MB.
+
+Not measured: energy, other cards, and speed against the original in ordinary math on the same card.
+
 ## Recovered from older versions (2026-12-31)
 
 These were in earlier versions of the project and had dropped out of the latest notes. All RECORDED, none rerun.
