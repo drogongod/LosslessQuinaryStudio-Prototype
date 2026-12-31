@@ -1,6 +1,6 @@
 # Findings: exact base-3 / base-5 weights and Egyptian (multiply-free) math
 
-**Work in progress.** Last updated 2026-12-30. Free for noncommercial use (PolyForm Noncommercial 1.0.0); commercial use needs a paid license, see `LICENSE`.
+**Work in progress.** Last updated 2026-12-31. Free for noncommercial use (PolyForm Noncommercial 1.0.0); commercial use needs a paid license, see `LICENSE`.
 
 This file exists because these findings have been lost and rediscovered more than once as the work passed between people and AI tools. **Add to it. Do not delete an entry; change its status.**
 
@@ -199,6 +199,25 @@ What the bigger model shook out: conversion now goes part by part, so a model la
 - One block of card memory for all tables instead of one each saved about 0.3 GB on Gemma: the driver rounds every piece up to 2 MB.
 
 Not measured: energy, other cards, and speed against the original in ordinary math on the same card.
+
+## Lossless compression in graphics memory: how far it can go (2026-12-31)
+
+The idea (Jonathan David Wint): ordinary memory compression is not used for model weights on a graphics card because it does badly on float weights and cannot be unpacked in parallel. Weights kept as exact digits can be stored compressed and *run from the compressed form*. **It works** (see the graphics card section): 16 bits became 10.8, unpacked in parallel at about 280 GB/s, 0 scores different.
+
+Bits per weight on real BF16 weights (Gemma 4 12B chat: 542 million weights in 13 tables). MEASURED
+
+| Lossless storage | Gemma 4 12B | Qwen3-1.7B |
+|---|---|---|
+| Original | 16 | 16 |
+| zstd on the file | 12.43 | 12.40 |
+| zstd, bytes split first | 11.22 | 11.17 |
+| **Egyptian tight format, whole model, runs as it is** | **10.77** | **10.8** |
+| Floor: every number coded perfectly, row and column sizes known | 10.50 | 10.49 |
+
+- **Where the randomness is.** Of the 10.5 bits, the sign takes 1.00 and the size digits 6.93 of a possible 7: pure noise that no lossless method can remove. Only the shift is squeezable (8 bits down to 2.57), and the tight format already does that.
+- **The base does not change this.** Base 3, 5 and 2 are different ways to write the same number, so the randomness is the same. What the digits bring is a form a card can read in parallel. MEASURED for the total, true by definition for the base.
+- So about 2.5% is left for exact BF16 weights. Neighbours, rows and columns were checked and tell almost nothing about each other.
+- **Fewer possible values squeeze to far less.** Real Gemma weights rounded for this estimate only (quality not tested), with a 16-bit scale per 32 weights: 4-bit 6.70 to 6.28 GB, two base-5 digits 7.66 to 6.52 GB, one base-5 digit 4.20 to 3.91 GB, one base-3 digit 3.10 to 3.03 GB. A model *trained* in few digits could be squeezed this way with nothing lost. CALCULATED
 
 ## Recovered from older versions (2026-12-31)
 

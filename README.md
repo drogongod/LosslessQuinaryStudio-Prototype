@@ -1,11 +1,28 @@
 # LosslessQuinaryStudio Prototype (Base-3 / Base-5 <= 1 GB RAM Converter, Live Chat, Parameter Growth & Lucy Local Learning)
 
-> **WORK IN PROGRESS.** This is a prototype and parts of it do not do what they should yet. The main gap: **lossless copies are exact on disk but are unpacked to 32-bit floats when they run.** What has been measured, what is only recorded and what is still unproven is in **[FINDINGS.md](FINDINGS.md)**.
+> **WORK IN PROGRESS.** This is a prototype and parts of it do not do what they should yet. The main gap: lossless `.lqs` copies (tabs 1 and 2) are exact on disk but are unpacked to 32-bit floats when they run. **The Egyptian engine (tab 3) does not have that gap: it runs straight from the compressed digits.** What has been measured, what is only recorded and what is still unproven is in **[FINDINGS.md](FINDINGS.md)**.
 >
 > **License:** free for noncommercial use. If you want to make money with it, you need a paid commercial license from the author. See [`LICENSE`](LICENSE).
 
 Required Notice: Copyright Jonathan David Wint (`drogongod/lossless-ternary`)  
 License: **Dual-Licensed — PolyForm Noncommercial License 1.0.0 (free noncommercial) / Paid Commercial License** (see `LICENSE`)
+
+## Compressed graphics memory: run a model while it stays compressed, with nothing lost
+
+**The idea (Jonathan David Wint):** keep the weights *losslessly* compressed in graphics memory and run the model from that compressed form. Ordinary memory compression is not used for this, because it does badly on floating-point weights and cannot be unpacked in parallel. So do not store floats. Store each weight exactly, as base-5 digits plus a shift, in blocks that every thread of the card can read for itself. The same format lets the model run on an ordinary processor too.
+
+**It works.** Measured on an RTX 4090 Laptop (16 GB) with an i9-13980HX:
+
+| Exact model, nothing rounded | Original | Compressed, and running that way | Processor | Graphics card |
+|---|---|---|---|---|
+| Qwen3-1.7B | 4.06 GB | 2.32 GB | 12.7 word-pieces/s | 37.6 to 42.4 |
+| Gemma 4 12B | 23.92 GB | 16.10 GB | 1.95 | 6.7 to 7.3 (15.0 GB on the card, the rest on the processor) |
+
+Every weight comes back bit for bit, and the card and the processor gave the same whole number for every score compared. There is no multiplication in the weight math: a small table, doubling and adding.
+
+**What it cannot do:** exact 16-bit weights have a floor of about 10.5 bits, and this is at 10.8. Models trained in only a few digits could be squeezed much further, also without loss; that is calculated, not built. Details and numbers: [FINDINGS.md](FINDINGS.md). Code: [`experimental/egyptian_base5`](experimental/egyptian_base5).
+
+**Using it:** free for personal and other noncommercial use. If you make money with it, you need a paid license from the author; see [`LICENSE`](LICENSE).
 
 ## What This Prototype Does
 1. **Strictly Read-Only Source**: Never modifies or writes inside your source `.safetensors` model folder.
