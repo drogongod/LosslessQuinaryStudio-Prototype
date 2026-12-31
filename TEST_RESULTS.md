@@ -76,6 +76,10 @@ python tests/test_quality.py original ORIGINAL_FOLDER original.npz
 python tests/test_quality.py CONVERTED_FOLDER original.npz
 ```
 
+**Memory in long talks.** Told a name and a pet's name at the start, Lossless and Small 12B still knew both after about 3,000 word-pieces, and Qwen3-1.7B Lossless after passing the 8,192 limit. Tiny did too, once, in a talk of the same length. Asked one fact at each of five distances up to 1,850, Small got all five and Tiny four (it said "Worwich" for Norwich).
+
+`python tests/test_talk.py CONVERTED_FOLDER [--card] [--short] [--long]`
+
 ## 5. Speed and energy
 
 One answer of 200 word-pieces. Energy is everything the processor chip and the graphics card used in that time, by their own meters, divided by the word-pieces. The screen, memory and drives are not counted. *Above idle* leaves out what the laptop would have used anyway.
@@ -133,7 +137,7 @@ For 1.1 these runs have not been done yet. The new small format was built with g
 
 ## 8. What has not been tested
 
-- Talks longer than 2,048 word-pieces (the current limit), or standard benchmark suites such as MMLU.
+- How well the models follow very long talks beyond simple recall, or standard benchmark suites such as MMLU.
 - Energy at the wall socket, and on any other computer.
 - **Add Small and Tiny.bat** on a clean computer, and making Small and Tiny on Linux (GitHub's test machines have no PyTorch and skip that test). The converter itself was tested with PyTorch 2.5.1 on Windows.
 - Knowledge, reasoning and coding tests for Small and Tiny.

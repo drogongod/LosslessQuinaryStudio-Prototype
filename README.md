@@ -87,7 +87,7 @@ Without the window:
 .venv\Scripts\python egypt\egypt_chat.py NEW_FOLDER --card
 ```
 
-**Limits today:** text only (picture and sound parts are kept exactly but not run); Qwen3 and Gemma 4 without mixture-of-experts; talks up to 2,048 word-pieces, answers up to 1,200; it always picks the likeliest next word, so the same question gets the same answer.
+**Limits today:** text only (picture and sound parts are kept exactly but not run); Qwen3 and Gemma 4 without mixture-of-experts; talks up to 8,192 word-pieces, then the middle of the talk is let go; answers up to 1,200; it always picks the likeliest next word, so the same question gets the same answer.
 
 ## The idea
 

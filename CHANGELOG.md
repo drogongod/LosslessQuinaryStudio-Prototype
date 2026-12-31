@@ -6,6 +6,8 @@
 - All 48 layers of the lossless Gemma 4 12B fit on a 16 GB card.
 - The processor sleeps while the card works, instead of burning energy waiting.
 - Quality, speed and energy measured against llama.cpp: see TEST_RESULTS.md. The tests to repeat it are `tests/test_quality.py` and `tests/test_energy.py`.
+- **Longer memory.** A talk now holds 8,192 word-pieces instead of about 1,900. Before, the program then forgot the whole talk at once. Now it keeps the beginning and the latest part, lets go of some of the middle, and says so.
+- **Quicker replies in long talks.** The model no longer rereads the whole talk for every new message.
 - Files made with 1.0.0 still work.
 
 ## 1.0.0 (2026-12-31)
