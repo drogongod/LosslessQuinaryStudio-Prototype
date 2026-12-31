@@ -41,7 +41,7 @@ jobs:
         with: {python-version: '3.13'}
       - shell: bash
         env: {GH_TOKEN: "${{ github.token }}"}
-        run: gh release download -R ${{ github.repository }} -p '*windows.zip' && mkdir 'a folder' && unzip -q *.zip -d 'a folder' && mv 'a folder'/* 'a folder/studio'
+        run: gh release download -R ${{ github.repository }} -p '*windows.zip' && mkdir 'a folder' && python -m zipfile -e *windows.zip 'a folder' && mv 'a folder'/* 'a folder/studio'
       - shell: cmd
         working-directory: a folder/studio
         run: Install.bat < nul
