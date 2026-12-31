@@ -32,3 +32,16 @@ jobs:
       - run: sh install.sh
       - run: .venv/bin/python tests/test_tight.py && .venv/bin/python tests/test_model.py math
       - run: .venv/bin/python -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu && .venv/bin/python tests/test_small.py
+  release:                 # the published zip itself, installed the way a user does; started by hand
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.13'}
+      - shell: bash
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: gh release download -R ${{ github.repository }} -p '*windows.zip' && mkdir 'a folder' && unzip -q *.zip -d 'a folder' && mv 'a folder'/* 'a folder/studio'
+      - shell: cmd
+        working-directory: a folder/studio
+        run: Install.bat < nul
