@@ -207,7 +207,7 @@ __global__ void best_part(const In y, int n, i64 *top, int *who, const int *E) {
     __shared__ long long most; __shared__ u32 first; int i = threadIdx.x + (blockIdx.x << 10); if (!threadIdx.x) { most = LLONG_MIN; first = 0xffffffffu; } __syncthreads();
     i64 v = i < n ? take(y, i, *E) : LLONG_MIN; atomicMax(&most, (long long)v); __syncthreads(); if (v == most) atomicMin(&first, (u32)i); __syncthreads(); if (!threadIdx.x) { top[blockIdx.x] = most; who[blockIdx.x] = (int)first; }
 }
-static struct { char *mem, *in, *cin; i64 *x, *a, *b, *c, *t, *tq, *tk, *tv, *mm, *y, *top; int16_t *s; int *E, *tops, *who; u8 *ups[2]; i64 *curve; NormW *w; Att *att; Pool *pools; u32 *went; int head, on, tables, clean; } G_;
+static struct { char *mem, *in, *cin; i64 *x, *a, *b, *c, *t, *tq, *tk, *tv, *mm, *y, *top; int16_t *s; int *E, *tops, *who; u8 *ups[2]; i64 *curve; NormW *w; Att *att; Pool *pools; u32 *went; int head, on, tables, clean; cudaEvent_t bell; } G_;
 static size_t need_kv(const Model *m, const Layer *l) { size_t r = l->window && l->window < m->maxlen ? l->window : m->maxlen; r = (r + 31) & ~(size_t)31; return r; }
 /* start a kernel whose eight blocks run together and can wait for each other */
 template <class... X> static void team_(void (*f)(X...), X... x) { void *p[] = {(void *)&x...}; TRY(cudaLaunchCooperativeKernel((const void *)f, 8, 512, p, 0, line)); }
@@ -258,9 +258,11 @@ EXPORT int card_model_start(const Model *m, int *head) {
         Att *a = G_.att + i; size_t r = need_kv(m, l); a->qn = w[2]; a->kn = w[3]; a->vn = w[4]; ROOM(a->K, int16_t, r * l->kv * l->dim); ROOM(a->V, int16_t, r * l->kv * l->dim); ROOM(a->ke, int16_t, r * l->kv); ROOM(a->ve, int16_t, r * l->kv);
         a->kv = l->kv; a->dim = l->dim; a->slots = (int)r; a->heads = m->heads; while ((l->kv << a->copies) < m->heads) a->copies++; a->scale = m->scale[l->kind]; a->eps = m->eps; a->cs = (i64 *)G_.cin + (l->kind << 8); a->sn = (i64 *)G_.cin + 512 + (l->kind << 8);
     }
-    NORM(G_.w[m->layers * 7], m->last); TRY(cudaDeviceSynchronize()); for (int i = 0; i < 16; i++) { Pool p; memset(&p, 0, sizeof p); p.most = LLONG_MIN; TRY(cudaMemcpy(G_.pools + i, &p, sizeof p, cudaMemcpyHostToDevice)); } TRY(cudaMemsetAsync(G_.tq, 0, big * 8, line));
+    TRY(cudaEventCreateWithFlags(&G_.bell, cudaEventBlockingSync | cudaEventDisableTiming)); NORM(G_.w[m->layers * 7], m->last); TRY(cudaDeviceSynchronize()); for (int i = 0; i < 16; i++) { Pool p; memset(&p, 0, sizeof p); p.most = LLONG_MIN; TRY(cudaMemcpy(G_.pools + i, &p, sizeof p, cudaMemcpyHostToDevice)); } TRY(cudaMemsetAsync(G_.tq, 0, big * 8, line));
     if (at > all) return 4; if (bad != cudaSuccess) return 5; used += at; G_.on = 1; *head = G_.head; return 0;
 }
+/* wait for the card asleep instead of spinning: a spinning core costs as much energy as a good part of the answer */
+static void rest(void) { TRY(cudaEventRecord(G_.bell, line)); TRY(cudaEventSynchronize(G_.bell)); }
 /* One word. x: the word's numbers, cs/sn: this place's turns. logits: scores before the cap, or NULL. Returns the likeliest word, -1 = not asked, -2 = s and e are ready for the output table on the processor, -3 = the card failed. */
 EXPORT int card_model_step(const Model *m, const i64 *x, const i64 *cs, const i64 *sn, i64 *logits, int want, int16_t *s, int *e) {
     int H = m->hidden, N = m->inner, zoom = m->gelu ? 1 : 0; memcpy(G_.in, cs, 4096); memcpy(G_.in + 4096, sn, 4096); memcpy(G_.in + 8192, x, (size_t)H * 8); NormW none; memset(&none, 0, sizeof none);
@@ -284,10 +286,10 @@ EXPORT int card_model_step(const Model *m, const i64 *x, const i64 *cs, const i6
     int r = -1;
     if (want && G_.head) {
         const FullMat *h[1] = {&m->head}; i64 *yh[1] = {G_.y}; weigh(1, h, yh, got, G_.s, m->head.m.K);
-        if (logits) { if (got[0].low != PLAIN) { int all = m->head.small->S * 32; round_small<<<(all + 255) / 256, 256, 0, line>>>(got[0], G_.y, m->vocab, all, G_.E); } TRY(cudaMemcpyAsync(logits, G_.y, (size_t)m->vocab * 8, cudaMemcpyDeviceToHost, line)); TRY(cudaStreamSynchronize(line)); }
-        else { int k = (m->vocab + 1023) / 1024; static i64 top[4096]; static int who[4096]; if (k > 4096) return -3; best_part<<<k, 1024, 0, line>>>(got[0], m->vocab, G_.top, G_.who, G_.E); TRY(cudaMemcpyAsync(top, G_.top, k * 8, cudaMemcpyDeviceToHost, line)); TRY(cudaMemcpyAsync(who, G_.who, k * 4, cudaMemcpyDeviceToHost, line)); TRY(cudaStreamSynchronize(line)); int a = 0; for (int i = 1; i < k; i++) if (top[i] > top[a]) a = i; r = who[a]; }
-    } else if (want) { TRY(cudaMemcpyAsync(s, G_.s, (size_t)(H + 128) * 2, cudaMemcpyDeviceToHost, line)); TRY(cudaMemcpyAsync(e, G_.E, 4, cudaMemcpyDeviceToHost, line)); TRY(cudaStreamSynchronize(line)); r = -2; }
-    else TRY(cudaStreamSynchronize(line));                      /* the next word reuses G_.in */
+        if (logits) { if (got[0].low != PLAIN) { int all = m->head.small->S * 32; round_small<<<(all + 255) / 256, 256, 0, line>>>(got[0], G_.y, m->vocab, all, G_.E); } TRY(cudaMemcpyAsync(logits, G_.y, (size_t)m->vocab * 8, cudaMemcpyDeviceToHost, line)); rest(); }
+        else { int k = (m->vocab + 1023) / 1024; static i64 top[4096]; static int who[4096]; if (k > 4096) return -3; best_part<<<k, 1024, 0, line>>>(got[0], m->vocab, G_.top, G_.who, G_.E); TRY(cudaMemcpyAsync(top, G_.top, k * 8, cudaMemcpyDeviceToHost, line)); TRY(cudaMemcpyAsync(who, G_.who, k * 4, cudaMemcpyDeviceToHost, line)); rest(); int a = 0; for (int i = 1; i < k; i++) if (top[i] > top[a]) a = i; r = who[a]; }
+    } else if (want) { TRY(cudaMemcpyAsync(s, G_.s, (size_t)(H + 128) * 2, cudaMemcpyDeviceToHost, line)); TRY(cudaMemcpyAsync(e, G_.E, 4, cudaMemcpyDeviceToHost, line)); rest(); r = -2; }
+    else rest();                      /* the next word reuses G_.in */
     return bad == cudaSuccess ? r : -3;
 }
-static void model_close(void) { if (G_.in) cudaFreeHost(G_.in); free(G_.w); free(G_.att); memset(&G_, 0, sizeof G_); }
+static void model_close(void) { if (G_.in) cudaFreeHost(G_.in); if (G_.bell) cudaEventDestroy(G_.bell); free(G_.w); free(G_.att); memset(&G_, 0, sizeof G_); }

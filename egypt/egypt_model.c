@@ -317,7 +317,13 @@ EXPORT int egypt_whole(const Model *m, void *start, void *step) {            /* 
     memcpy(&whole.step, &step, sizeof step); whole.m = m; return 0;
 }
 static int all_there(const Model *m) { return whole.m == m && (m->head.small ? m->head.small->card != NULL : m->head.card && m->head.there == m->head.S); }      /* the output table too */
-typedef struct { Model *m; int word; i64 *logits; int best, failed; } Step;       /* best: -1 = only the likeliest word is wanted */
+typedef struct { Model *m; int word; i64 *logits; int best, failed, left, e; } Step;       /* best: -1 = only the likeliest word is wanted; left: the card is done, the output table is still to do (its inputs: e) */
+static int16_t *inputs(const Model *m) { size_t big = (size_t)(m->inner > m->hidden ? m->inner : m->hidden) + 8192; return (int16_t *)(m->work + (big << 2) + big + big + big); }
+static void lead_tail(void *arg) {
+    Step *o = arg; Model *m = o->m; int16_t *s = inputs(m);
+    if (o->left) { memset(s + m->hidden, 0, 256); feed((const Mat *[]){&m->head}, &o->logits, 1, s, o->e); }
+    if (m->cap) { Cap cp = {m, o->logits}; share(do_cap, &cp, (m->vocab + 4095) >> 12); }
+}
 static void lead_step(void *arg) {
     Model *m = ((Step *)arg)->m; int word = ((Step *)arg)->word; i64 *logits = ((Step *)arg)->logits;
     int H = m->hidden, N = m->inner, zoom = m->gelu ? 1 : 0;
@@ -331,10 +337,9 @@ static void lead_step(void *arg) {
     }
     for (int k = 0; k < 2; k++) for (int i = k << 8; i < (k << 8) + (m->span[k] >> 1); i++) { eg_turn((uint64_t)m->angle[i], cs + i, sn + i); cs[i] = shr(cs[i], 42); sn[i] = shr(sn[i], 42); m->angle[i] = (i64)((uint64_t)m->angle[i] + m->step[i]); }
     if (whole.m == m) {
-        Step *o = arg; int e = 0, r = whole.step(m, x, cs, sn, logits, logits || o->best, s, &e);
+        Step *o = arg; int r = whole.step(m, x, cs, sn, logits, logits || o->best, s, &o->e);
         if (r == -3) { o->failed = 1; return; }
-        if (r == -2) { memset(s + H, 0, 256); feed((const Mat *[]){&m->head}, &logits, 1, s, e); }     /* the output table stayed with the processor */
-        if (o->best) o->best = r; else if (logits && m->cap) { Cap cp = {m, logits}; share(do_cap, &cp, (m->vocab + 4095) >> 12); }
+        o->left = r == -2; if (o->best) o->best = r;
         m->pos++; return;
     }
     int16_t *kc = m->kc, *vc = m->vc, *ke = m->ke, *ve = m->ve;
@@ -371,11 +376,14 @@ static void lead_step(void *arg) {
 }
 EXPORT int egypt_step(Model *m, int word, i64 *logits) {
     if (m->pos >= m->maxlen || word < 0 || word >= m->vocab) return 1;
-    Step s = {m, word, logits, 0, 0}; together(all_there(m) && !m->cap ? 1 : m->threads, lead_step, &s); return s.failed ? 2 : 0;
+    Step s = {m, word, logits, 0, 0, 0, 0}; if (whole.m != m) { together(m->threads, lead_step, &s); return 0; }
+    together(1, lead_step, &s);                                  /* the other threads sleep while the card works */
+    if (!s.failed && logits && (s.left || m->cap)) together(m->threads, lead_tail, &s);
+    return s.failed ? 2 : 0;
 }
 /* One word in, the likeliest next word out (or -1). Saves carrying a quarter million scores off the card. scores: room for vocab numbers. */
 EXPORT int egypt_next(Model *m, int word, i64 *scores) {
     if (!all_there(m)) { if (egypt_step(m, word, scores)) return -1; int r = 0; for (int i = 1; i < m->vocab; i++) if (scores[i] > scores[r]) r = i; return r; }
     if (m->pos >= m->maxlen || word < 0 || word >= m->vocab) return -1;
-    Step s = {m, word, NULL, -1, 0}; together(1, lead_step, &s); return s.failed ? -1 : s.best;
+    Step s = {m, word, NULL, -1, 0, 0, 0}; together(1, lead_step, &s); return s.failed ? -1 : s.best;
 }
