@@ -29,7 +29,8 @@ try:
     save(a+'/model.safetensors',T,'F16'); refused('weights in another number type are refused','BF16',a,b)
     json.dump(dict(c,model_type='llama'),open(a+'/config.json','w')); refused('an unknown model design is refused','Only plain Qwen3',a,b)
     json.dump(dict(c,intermediate_size=300),open(a+'/config.json','w')); refused('a size the engine can not run is refused before converting','multiples of 128',a,b); json.dump(c,open(a+'/config.json','w'))
-    save(a+'/model.safetensors',T); before=hashlib.sha256(open(a+'/model.safetensors','rb').read()).hexdigest()
+    json.dump(dict(c,num_key_value_heads=4),open(a+'/config.json','w')); save(a+'/model.safetensors',T); refused('settings that do not match the tables are refused','config.json says',a,b); json.dump(c,open(a+'/config.json','w'))
+    before=hashlib.sha256(open(a+'/model.safetensors','rb').read()).hexdigest()
     real=E.check; E.check=lambda p: (_ for _ in ()).throw(SystemExit('NOT EXACT')); refused('a failed conversion leaves no half file','NOT EXACT',a,b); E.check=real
     E.convert(a,b,log=lambda t:None); check('converts, after an earlier failure in the same folder',os.path.exists(b+'/'+E.NAME))
     check('the original file was not changed',before==hashlib.sha256(open(a+'/model.safetensors','rb').read()).hexdigest())

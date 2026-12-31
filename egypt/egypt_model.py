@@ -78,19 +78,27 @@ def read(path):
 def bf16_parts(u):
     """Sign x size and exponent of ordinary BF16 numbers, as whole numbers."""
     u=u.astype(np.int64); e=(u>>7)&255; m=np.where(e>0,(u&127)|128,u&127); return np.where(u>>15,-m,m),np.maximum(e,1)
+def gemma_layers(t,stop):
+    """Newer Transformers versions list the full-attention layers' own sizes one by one (per_layer_config). Turn that into the older form."""
+    own=t.get('per_layer_config') or {}
+    if not own: return t
+    full=[i for i,k in enumerate(t['layer_types']) if k=='full_attention']; kinds={json.dumps(v,sort_keys=True) for v in own.values()}
+    if sorted(map(int,own))!=full or len(kinds)!=1 or set(own[str(full[0])])-{'head_dim','num_key_value_heads'}: stop('its layers differ in a way this engine does not know')
+    v=own[str(full[0])]; return dict(t,global_head_dim=v.get('head_dim',t['head_dim']),num_global_key_value_heads=v.get('num_key_value_heads',t['num_key_value_heads']))
 def design(c):
     """What the engine needs to know about a model, from its config.json. Refuses designs it does not know."""
     stop=lambda why: (_ for _ in ()).throw(SystemExit('Only plain Qwen3-type and Gemma-4-type models are supported so far ('+why+').'))
     if c.get('model_type')=='qwen3':
+        if c.get('per_layer_config'): stop('its layers differ from each other')
         rope=c.get('rope_scaling') or {}; theta=c.get('rope_theta') or (c.get('rope_parameters') or {}).get('rope_theta'); d=c['head_dim']
         if c['hidden_act']!='silu' or c.get('attention_bias') or c.get('use_sliding_window') or rope.get('rope_type','default')!='default': stop('unusual settings')
         return dict(c=c,pre='model.',gemma=False,layers=[(c['num_key_value_heads'],d,0,0)]*c['num_hidden_layers'],theta=(int(theta),0),span=(d,0),turning=(d//2,0))
     if c.get('model_type') in ('gemma4_unified','gemma4','gemma4_text','gemma4_unified_text'):
-        t=c.get('text_config') or c; r=t['rope_parameters']; f,w=r['full_attention'],r['sliding_attention']; d,g=t['head_dim'],t.get('global_head_dim') or t['head_dim']
+        t=gemma_layers(c.get('text_config') or c,stop); r=t['rope_parameters']; f,w=r['full_attention'],r['sliding_attention']; d,g=t['head_dim'],t.get('global_head_dim') or t['head_dim']
         if t['hidden_activation']!='gelu_pytorch_tanh' or t.get('attention_bias') or t.get('enable_moe_block') or t.get('num_kv_shared_layers') or t.get('hidden_size_per_layer_input') or not t.get('attention_k_eq_v') or w['rope_type']!='default' or f['rope_type']!='proportional' or f.get('factor',1)!=1 or t.get('use_bidirectional_attention')=='all': stop('this Gemma has extra parts')
         cap=t.get('final_logit_softcapping') or 0
         if cap!=int(cap): stop('unusual score cap')
-        return dict(c=t,pre='model.language_model.' if 'text_config' in c else 'model.',gemma=True,cap=int(cap),layers=[(t['num_global_key_value_heads'],g,1,0) if k=='full_attention' else (t['num_key_value_heads'],d,0,t['sliding_window']) for k in t['layer_types']],
+        return dict(c=t,pre='model.language_model.' if 'text_config' in c else 'model.',gemma=True,cap=int(cap),layers=[(t.get('num_global_key_value_heads') or t['num_key_value_heads'],g,1,0) if k=='full_attention' else (t['num_key_value_heads'],d,0,t['sliding_window']) for k in t['layer_types']],
             theta=(int(w['rope_theta']),int(f['rope_theta'])),span=(d,g),turning=(d//2,int(f.get('partial_rotary_factor',1)*g//2)))
     stop('this one is '+str(c.get('model_type')))
 def fits(D):
@@ -179,7 +187,9 @@ def convert(src,dst,log=print):
     if not files: raise SystemExit('that folder has no .safetensors files. GGUF, .bin and .pt models can not be converted; get the original safetensors version.')
     if not os.path.exists(src+'/config.json'): raise SystemExit('that folder has no config.json; download the whole model folder, not just the weights')
     if os.path.exists(dst) and set(os.listdir(dst))-{NAME+'.part'}: raise SystemExit('the output folder is not empty: '+dst)
-    D=fits(design(json.load(open(src+'/config.json',encoding='utf-8')))); T,N=needed(D); names={}
+    try: D=fits(design(json.load(open(src+'/config.json',encoding='utf-8'))))
+    except (KeyError,ValueError) as e: raise SystemExit(f'config.json is damaged or in a form this version does not know ({e})')
+    T,N=needed(D); names={}
     for f in files:
         try: names.update(open_safetensors(f))
         except (ValueError,KeyError): raise SystemExit('this file is damaged or not finished downloading: '+f)
@@ -187,6 +197,11 @@ def convert(src,dst,log=print):
     elif not (D['c'].get('tie_word_embeddings',False)): raise SystemExit('this model has no output table')
     miss=[n for n in T+N if n not in names]
     if miss: raise SystemExit('this model lacks parts the engine needs: '+', '.join(miss[:4]))
+    c=D['c']; H=c['hidden_size']; h=c['num_attention_heads']                      # do the settings and the real tables agree?
+    for i,(kv,d,_,_) in enumerate(D['layers']):
+        for part,want in (('self_attn.q_proj',[h*d,H]),('self_attn.k_proj',[kv*d,H]),('self_attn.o_proj',[H,h*d]),('mlp.up_proj',[c['intermediate_size'],H])):
+            n=f"{D['pre']}layers.{i}.{part}.weight"
+            if list(names[n][1])!=want: raise SystemExit(f'{n} is {names[n][1]} but config.json says {want}')
     spare=[n for n in names if n not in set(T+N)]; strange=[n for n in spare if D['pre']+'layers.' in n]
     if strange: raise SystemExit('this model has parts the engine does not know: '+', '.join(strange[:4]))
     other=[n for n,(kind,_,_) in names.items() if kind!='BF16']
