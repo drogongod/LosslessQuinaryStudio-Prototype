@@ -1,65 +1,106 @@
-# LosslessQuinaryStudio Prototype (Base-3 / Base-5 <= 1 GB RAM Converter, Live Chat, Parameter Growth & Lucy Local Learning)
+# LosslessQuinaryStudio
 
-> **WORK IN PROGRESS.** This is a prototype and parts of it do not do what they should yet. The main gap: lossless `.lqs` copies (tabs 1 and 2) are exact on disk but are unpacked to 32-bit floats when they run. **The Egyptian engine (tab 3) does not have that gap: it runs straight from the compressed digits.** What has been measured, what is only recorded and what is still unproven is in **[FINDINGS.md](FINDINGS.md)**.
->
-> **License:** free for noncommercial use. If you want to make money with it, you need a paid commercial license from the author. See [`LICENSE`](LICENSE).
+**Shrinks a language model to about two thirds of its size without changing a single bit, and runs it straight from the small file.** On an ordinary processor or an NVIDIA graphics card, with no multiplication in the weight math.
 
-Required Notice: Copyright Jonathan David Wint (`drogongod/lossless-ternary`)  
-License: **Dual-Licensed — PolyForm Noncommercial License 1.0.0 (free noncommercial) / Paid Commercial License** (see `LICENSE`)
+By Jonathan David Wint. Free for noncommercial use; [making money with it needs a paid license](COMMERCIAL.md).
 
-## Compressed graphics memory: run a model while it stays compressed, with nothing lost
+![The chat window](docs/chat.png)
 
-**The idea (Jonathan David Wint):** keep the weights *losslessly* compressed in graphics memory and run the model from that compressed form. Ordinary memory compression is not used for this, because it does badly on floating-point weights and cannot be unpacked in parallel. So do not store floats. Store each weight exactly, as base-5 digits plus a shift, in blocks that every thread of the card can read for itself. The same format lets the model run on an ordinary processor too.
+> ### Please read this first
+> - **This does not work with llama.cpp, Ollama, LM Studio, vLLM or Transformers.** The `.egypt5` files are a new format, and today only this program runs them. If you want to add support somewhere else, the format is written down in [FORMAT.md](FORMAT.md).
+> - **This is not quantization.** A 4-bit GGUF is smaller and faster than this, because it throws most of each weight away. Here every bit comes back.
+> - **It is young.** Version 1.0, tested on one computer with two models. Bug reports are welcome.
 
-**It works.** Measured on an RTX 4090 Laptop (16 GB) with an i9-13980HX:
+## What you get
 
-| Exact model, nothing rounded | Original | Compressed, and running that way | Processor | Graphics card |
+| Model, nothing rounded | Original | Converted, and it runs like that | Graphics card | Processor |
 |---|---|---|---|---|
-| Qwen3-1.7B | 4.06 GB | 2.32 GB | 12.7 word-pieces/s | 37.6 to 42.4 |
-| Gemma 4 12B | 23.92 GB | 16.10 GB | 1.95 | 6.7 to 7.3 (15.0 GB on the card, the rest on the processor) |
+| Qwen3-1.7B | 4.06 GB | **2.32 GB** (57%) | 27 to 38 a second | 11 to 12.5 a second |
+| Gemma 4 12B | 23.92 GB | **16.10 GB** (67%) | 5 to 7 a second, together with the processor | about 1.9 a second |
 
-Every weight comes back bit for bit, and the card and the processor gave the same whole number for every score compared. There is no multiplication in the weight math: a small table, doubling and adding.
+Speeds are word-pieces (tokens) a second for one conversation up to 2,000 long, on an RTX 4090 Laptop with 16 GB and an i9-13980HX.
 
-**What it cannot do:** exact 16-bit weights have a floor of about 10.5 bits, and this is at 10.8. Models trained in only a few digits could be squeezed much further, also without loss; that is calculated, not built. Details and numbers: [FINDINGS.md](FINDINGS.md). Code: [`experimental/egyptian_base5`](experimental/egyptian_base5).
+**Does it still behave like the original?** Compared with Qwen3-1.7B in full 32-bit precision over 2,000 word-pieces:
 
-**Using it:** free for personal and other noncommercial use. If you make money with it, you need a paid license from the author; see [`LICENSE`](LICENSE).
+| | Same next word | Score difference |
+|---|---|---|
+| The original at its normal 16 bits | 98.55% | 1.250% |
+| **Converted, this engine** | **99.50%** | **0.281%** |
 
-## What This Prototype Does
-1. **Strictly Read-Only Source**: Never modifies or writes inside your source `.safetensors` model folder.
-2. **Base-3 (Ternary) / Base-5 (Quinary) Switch**: Choose Base-3 for compact ternary seeds or Base-5 for fast packed quinary inference.
-3. **5-Stop Lossless ↔ Fast/Packed Slider (All Stops Convert)**:
-   - `Lossless Exact`: Bit-exact `LQSP3` streaming archive verified back from disk (`raw_bits_mismatch == 0`, preserving `-0.0`, subnormals, NaN/Inf, and sparse outliers).
-   - `D=4 / D=3 / D=2 / D=1`: Packed `LQPP1` G=128 MSB-first runtime format with real measured relative L2 error in the receipt.
-4. **Strict `<= 1 GB` Peak RAM Streaming**: Zero `import torch` during `.safetensors` conversion, byte-budgeted row chunks, and live OS RSS monitoring.
-5. **Live Model Chat (Byte-Level BLM & HF Checkpoints) + Stackable Parameter Growth + Lucy Local Learning**:
-   - **Live `.lqp` / `.lqs` Chat (`launch_model.py`)**: supports **Byte-Level Language Models (BLM, `V=256` raw UTF-8 bytes `0..255`, zero BPE/subword — matching Lucy's strict byte-level invariant)** automatically or via `--byte-level`, as well as external HuggingFace multimodal/Omni checkpoints (`thinker.*`, `language_model.*`), unified `torch.inference_mode()` decode, tied `lm_head` binding, and automatic cross-restart session continuity (`memory/session_history.json`).
-   - **True Parameter Growth** (`/grow`, `/freeze`, `/pack-shards`): spend RAM/VRAM reclaimed by Base-3/Base-5 compression to grow zero-initialized LoRA shards or physical SiLU neurons (`0.00e+00` perturbation at birth) on both `.lqp` and lossless `.lqs` seeds, seal mature shards with SHA-256 checksums, and compress frozen shards natively into Base-5 (4-bit) or Base-3 (2-bit) `.lqg.pt` blocks.
-   - **Lucy-Style Backprop-Free Local Learning, Autonomous Fact Capture & Sleep Consolidation** (`/learn-local`, `/sleep`, `--sleep-only`, `/teach`, `/update`, `/recall`, `/consolidate`):
-     - Automatically captures high-confidence personal/project facts during natural conversation into `memory/continual_memory.json` with Lucy-R22's `skip_idx` rollback guard and `.bak` power-loss recovery (opt-out with `--no-auto-learn`).
-     - Runs autonomous **Sleep Consolidation** (`/sleep [pack]`, `--sleep-only`, or automatically on clean chat exit): distills unconsolidated memories into active grown shards via backprop-free Lucy three-factor local plasticity, freezes & packs mature shards natively into Base-5 (4-bit) or Base-3 (2-bit) `.lqg.pt` blocks, verifies the Base-5/Base-3 seed SHA-256 is untouched, and writes an atomic receipt to `memory/sleep_log.json`.
-   - **2-Tab Desktop Studio GUI (`studio_gui.py`)**: Tab 1 converts & packages models under `<= 1 GB` RAM; Tab 2 (**Chat, Memory & Growth**) inspects any converted package with zero PyTorch at startup, lets you add verified memories directly, and provides one-click **Launch Live Chat**, **Run Sleep Consolidation**, and **Verify Base-5/3 Seed**.
-   - **Cryptographic Base-5 / Base-3 Seed Protection** (`--verify-seed`, `/seed`): verifies exact `.lqp`/`.lqs` SHA-256 hash, native C DLL oracle match, and frozen growth-shard seals before and after growth.
-6. **Portable Runtime-Dispatched Native C & CUDA Libraries**:
-   - `native_src/studio_runtime_cpu.c` uses GCC/Clang function multiversioning (`__attribute__((target("avx2,fma")))`) with a cached runtime CPUID check (`__builtin_cpu_supports`) — **zero `-mavx2`/`-mfma` flags on any compiler command line**, so one standalone binary runs fast on AVX2+FMA hosts and safely falls back without `SIGILL` on non-AVX2 CPUs or VMs (and links `-static` on Windows MinGW).
-7. **Self-Contained Output Model Folder**: Every converted model gets its own portable folder with:
-   - `weights/` (`.lqs` or `.lqp` + `conversion_receipt.json` with SHA-256 & peak RSS)
-   - `model_files/` (read-only copies of `config.json`, tokenizer files, and upstream model `LICENSE`)
-   - `runtime/` (`low_ram_codec.py`, `continual_memory.py`, `runtime_loader.py`)
-   - `memory/` & `growth/` (persistent facts, session history, sleep consolidation log, and stackable growth shards)
-   - `native/` (compiled CPU/CUDA DLL/SO + full `native/src/*.c` & `*.cu` source code + rebuild scripts)
-   - `runtime_config.json` (your chosen **CPU RAM / GPU VRAM / Hybrid Split** + context length)
-   - `launch_model.py` + `Run_Model.bat`
-   - `LICENSE` + `THIRD_PARTY_NOTICES.txt`
+All tests, the commands to repeat them, and what has *not* been tested: **[TEST_RESULTS.md](TEST_RESULTS.md)**.
 
-## Quick Start
-- **Windows GUI**: Double-click `Run_Studio.bat` (or run `python studio_gui.py`).
-- **Build Native Libraries Manually**: Run `build_native_dlls.bat` (Windows) or `./build_native_libs.sh` (Linux/macOS).
-- **Run 11-Stage Adversarial Verification Suite**:
-  ```bash
-  python tests/test_studio_prototype.py
-  ```
-  Verifies Base-3 & Base-5 bit-exact lossless read-back, `<= 1 GB` peak RSS, monotonic packed L2 error, portable 0-warning C runtime (including `K=100/193` tails and invalid nibble/trit clamping), parameter growth + Lucy local plasticity + radix consolidation, anti-amnesia session continuity, autonomous conversational fact capture + Sleep Consolidation, 2-tab Studio GUI smoke/inspector, 1-bit seed & frozen shard tamper rejection, and power-loss `.bak` recovery.
-- **Run One-Command RTX 4090 GPU Proof Harness**:
-  ```bash
-  python tests/bench_seed_grow_learn_gpu.py --model /path/to/hf_model --bases 5,3
-  ```
+## Install (Windows)
+
+1. Install [Python](https://www.python.org/downloads/) 3.10 or newer. Tick **Add python.exe to PATH**.
+2. Download the **windows.zip** from [Releases](https://github.com/drogongod/LosslessQuinaryStudio-Prototype/releases) and unpack it. (The green *Code* button gives you the source without the ready-built engine.)
+3. Double-click **Install.bat**. It sets everything up inside that folder and tests the engine on your computer.
+4. Double-click **Start Studio.bat**.
+
+**You need:** a processor with AVX2 (most since 2013 to 2015), and free memory a little larger than the converted file. The graphics card is optional: NVIDIA RTX 20 series or newer with a current driver.
+
+<details><summary>Linux</summary>
+
+```sh
+sudo apt install gcc python3-venv python3-tk
+git clone https://github.com/drogongod/LosslessQuinaryStudio-Prototype && cd LosslessQuinaryStudio-Prototype
+sh install.sh
+.venv/bin/python studio.py
+```
+Processor only for now.
+</details>
+
+## Use it
+
+**Run a model that is already converted:** download the whole model folder, open the **Chat** tab, choose the folder, press **Load**.
+
+**Convert one yourself:** download a **Qwen3** or **Gemma 4** model in its original `.safetensors` form (BF16, not GGUF). In the **Convert** tab choose its folder and a new empty folder. The original is only read. Every weight is checked against it before the program says *Done*.
+
+Without the window:
+```bat
+.venv\Scripts\python egypt\egypt_model.py convert MODEL_FOLDER NEW_FOLDER
+.venv\Scripts\python egypt\egypt_model.py check NEW_FOLDER
+.venv\Scripts\python egypt\egypt_chat.py NEW_FOLDER --card
+```
+
+**Limits today:** text only (picture and sound parts are kept exactly but not run); Qwen3 and Gemma 4 without mixture-of-experts; talks up to 2,048 word-pieces; it always picks the likeliest next word, so the same question gets the same answer.
+
+## The idea
+
+Ordinary compression does badly on model weights, and memory that has to be unpacked first saves nothing while the model runs. So the weights are not stored as floating-point numbers at all:
+
+1. Take the power of two out of each weight. What is left is a small whole number, and it is always *exactly* four base-5 digits. Three of those digits have 125 combinations, which fill 7 bits (128) almost perfectly; the fourth fits in what is left over.
+2. Common shifts take 2 bits. Rare ones spill over into a shared stream, so nothing pays for room it does not use.
+3. The blocks can be read independently, so every thread of a processor or graphics card can use them directly, in the compressed form.
+4. The math is done the ancient Egyptian way: prepare a small table, then look up, double and add. There is no multiplication, on purpose.
+
+The result is about 10.8 bits a weight. The information in 16-bit weights has a floor near 10.5 bits, so there is little left to gain without losing something.
+
+## What is in here
+
+| | |
+|---|---|
+| `studio.py` | the window |
+| `egypt/` | the engine: C for the processor, CUDA for the card, and the converter |
+| `tests/` | every test in [TEST_RESULTS.md](TEST_RESULTS.md) |
+| [FORMAT.md](FORMAT.md) | the file format, for people who want to support it elsewhere |
+| [FINDINGS.md](FINDINGS.md) | the research notes: what was tried, measured and rejected |
+| [CHANGELOG.md](CHANGELOG.md) | what changed |
+| `research/`, `older_tools/` | early engines, and the previous base-3/base-5 tools |
+
+Building the engine yourself: `egypt\build.bat` needs gcc (MinGW-w64), and for the card the NVIDIA CUDA toolkit and the Visual Studio C++ build tools.
+
+## If something goes wrong
+
+| It says | Do this |
+|---|---|
+| Python was not found | Install Python with **Add python.exe to PATH** ticked, then run `Install.bat` again |
+| The engine is missing | You have the source; get `windows.zip` from Releases |
+| No usable NVIDIA graphics card | Update the NVIDIA driver, or choose *Processor*. The answers are the same |
+| Only plain Qwen3-type and Gemma-4-type models | Other designs are not supported yet |
+| BF16 weights only | Get the original BF16 version, not FP8, GGUF or 4-bit |
+
+Anything else: [open an issue](https://github.com/drogongod/LosslessQuinaryStudio-Prototype/issues) and paste what it said.
+
+## License
+
+Copyright (c) Jonathan David Wint. [PolyForm Noncommercial 1.0.0](LICENSE): free for personal, study, research and other noncommercial use. Commercial use needs a paid license, see [COMMERCIAL.md](COMMERCIAL.md). Because of that rule this is *source-available*, not "open source" in the strict sense. Models keep their own licenses. Other people's software: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

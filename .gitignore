@@ -5,3 +5,7 @@ native/
 *.so
 experimental/**/_logits_*.npy
 experimental/**/talk_*.json
+.venv/
+_*.npy
+_*.json
+/dist/

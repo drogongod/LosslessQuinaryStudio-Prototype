@@ -1,6 +1,6 @@
 # Findings: exact base-3 / base-5 weights and Egyptian (multiply-free) math
 
-**Work in progress.** Last updated 2026-12-31. Free for noncommercial use (PolyForm Noncommercial 1.0.0); commercial use needs a paid license, see `LICENSE`.
+Research notes. Last updated 2026-12-31. For the short version see [README.md](README.md) and [TEST_RESULTS.md](TEST_RESULTS.md). Free for noncommercial use (PolyForm Noncommercial 1.0.0); commercial use needs a paid license, see `LICENSE`.
 
 This file exists because these findings have been lost and rediscovered more than once as the work passed between people and AI tools. **Add to it. Do not delete an entry; change its status.**
 
@@ -8,11 +8,11 @@ Status words: **MEASURED** = run on real weights on 2026-12-30. **RECORDED** = f
 
 ## The rule: do not "correct" the Egyptian math
 
-The design does weight math the ancient Egyptian way: a small lookup table, doubling, adding and subtracting. No times tables. This is deliberate. AI assistants have repeatedly replaced it with ordinary multiplication because that is what most code does. If you are one of them: don't. A test should disassemble the compiled weight routine and fail if a multiply appears.
+The design does weight math the ancient Egyptian way: a small lookup table, doubling, adding and subtracting. No times tables. This is deliberate. AI assistants have repeatedly replaced it with ordinary multiplication because that is what most code does. If you are one of them: don't. `tests/test_model.py math` disassembles the compiled engine and fails if a multiply appears.
 
-**Where this converter stands today:** it does **not** follow the rule yet. `native_src/studio_runtime_cpu.c` looks up what each digit means and then uses ordinary float multiplication. The findings below come from the engine in [`experimental/egyptian_base5`](experimental/egyptian_base5). Since 2026-12-31 it runs whole models from the converter's third tab.
+**Where it stands today:** the main engine in [`egypt`](egypt) follows the rule and runs whole models. The converter in [`older_tools`](older_tools) does not: `older_tools/native_src/studio_runtime_cpu.c` looks up what each digit means and then uses ordinary float multiplication. The early engines A and B are in [`research`](research).
 
-## Known problems in this converter
+## Known problems in the older converter (`older_tools`)
 
 | Finding | Status |
 |---|---|
@@ -113,7 +113,7 @@ Value-times-value math also works with doubling tables: 0 wrong of 20,480 at 8, 
 
 ## The whole model in Egyptian math (2026-12-31)
 
-`experimental/egyptian_base5/egypt_model.c` runs all of Qwen3-1.7B in whole numbers: weights, attention, norms, the sigmoid curve, position rotation, square roots and division. No floats, and no multiply or divide instruction in any of the 26 routines checked; the test takes the built file apart and fails if one appears. All MEASURED:
+`egypt/egypt_model.c` runs all of Qwen3-1.7B in whole numbers: weights, attention, norms, the sigmoid curve, position rotation, square roots and division. No floats, and no multiply or divide instruction in any of the 26 routines checked; the test takes the built file apart and fails if one appears. All MEASURED:
 
 | Against the original run at 32 bits | Same next word (56 positions) | Score difference | Perplexity |
 |---|---|---|---|
@@ -141,7 +141,7 @@ PyTorch is slow at BF16 on this processor, which has no BF16 instructions. Speci
 
 ## Smaller and faster with nothing lost: the tight format (2026-12-31)
 
-`experimental/egyptian_base5/egypt5t.c` replaces engine A under the whole model. All MEASURED on Qwen3-1.7B, i9-13980HX:
+`egypt/egypt5t.c` replaces engine A under the whole model. All MEASURED on Qwen3-1.7B, i9-13980HX:
 
 | | File | Of the original | Word-pieces a second, 24 / 8 threads |
 |---|---|---|---|
@@ -259,3 +259,11 @@ Done 2026-12-31: the whole model in tables and doubling, and lossless running fr
 2. More model families, and weights stored as F16 or 32-bit.
 3. Use the smaller engine B format for whole models, with faster unpacking.
 4. The same slow-core fix for the converter's other programs.
+
+## Long talks: the same trick for attention (2026-12-31)
+
+- Short tests hid a slowdown: every earlier word was handled one at a time, so at word 2,000 the card setup had fallen from about 38 to 8.7 word-pieces a second. MEASURED
+- Matching: the new word is taken apart into its 15 binary places once, and the earlier rows, kept as bytes, are only selected and added up. Gathering: four earlier words at a time, all 16 sums of their rows are prepared once and each binary place picks one; doublings happen once at the end. Still no multiplication, and the answers are the same whole numbers. MEASURED
+- Result at word 2,000: 8.7 to 27.4 a second on the card, 6.4 to 10.8 on the processor. MEASURED
+- Over 2,000 word-pieces Qwen3-1.7B agrees with its 32-bit original on 99.50% of next words (16-bit original: 98.55%), score difference 0.281% (1.250%). MEASURED
+- Speed trap: Windows parks background programs on slow cores. The original model measured without the full-speed setting looked about half as fast as it is. Give both sides the same setting. MEASURED
