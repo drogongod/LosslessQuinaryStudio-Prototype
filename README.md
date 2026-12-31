@@ -1,5 +1,9 @@
 # LosslessQuinaryStudio Prototype (Base-3 / Base-5 <= 1 GB RAM Converter, Live Chat, Parameter Growth & Lucy Local Learning)
 
+> **WORK IN PROGRESS.** This is a prototype and parts of it do not do what they should yet. The main gap: **lossless copies are exact on disk but are unpacked to 32-bit floats when they run.** What has been measured, what is only recorded and what is still unproven is in **[FINDINGS.md](FINDINGS.md)**.
+>
+> **License:** free for noncommercial use. If you want to make money with it, you need a paid commercial license from the author. See [`LICENSE`](LICENSE).
+
 Required Notice: Copyright Jonathan David Wint (`drogongod/lossless-ternary`)  
 License: **Dual-Licensed — PolyForm Noncommercial License 1.0.0 (free noncommercial) / Paid Commercial License** (see `LICENSE`)
 

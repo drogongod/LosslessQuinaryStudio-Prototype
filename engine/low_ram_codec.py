@@ -17,6 +17,17 @@ Design goals:
      measuring real relative L2 error during conversion and writing it into the receipt.
 - Works at full vectorized speed when NumPy is installed AND falls back cleanly to pure
   Python stdlib so the entire pipeline can be tested & verified anywhere.
+
+WORK IN PROGRESS - findings to keep (measured 2026-12-30 unless marked; see FINDINGS.md):
+- Changing base loses nothing; cutting digits does. With the power-of-two shift taken out first,
+  every BF16 weight is exact in at most 4 base-5 digits or 6 base-3 digits.
+- ZERO-SKIP: real weights have many zero digits (38.5% in base 3, 27.6% in base 5, groups of 16).
+  Not storing them takes exact base 3 from 18.1 to 15.6 bits per weight, below the original 16.
+  Random test data hides this, so always measure on real weights.
+- OWN SHIFT PER WEIGHT beats a shared group shift: 13.45 bits per weight, exact and runnable.
+- SPILLOVER: three base-5 digits share 7 bits (125 of 128 combinations), and rare deep shifts go
+  to a stream shared by the row: 12.3 bits. All of Qwen3-1.7B: 4.063 GB to 3.107 GB, 0 wrong bits.
+  Neither of these two formats is in this file yet.
 """
 from __future__ import annotations
 

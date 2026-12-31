@@ -22,6 +22,18 @@
  *   - Base-3: 4 trits/byte (2 bits/trit: 0->0, 1->+1, 2->-1, 3->0), MSB-first planes [r, d_msb, byte]
  *   - Base-5: 2 digits/byte (4 bits/digit: nibble - 2 in {-2,-1,0,+1,+2}), MSB-first planes
  *   - Per-group FP32 scale: scales[r * gpr + g], group_size = 128
+ *
+ * WORK IN PROGRESS - READ BEFORE EDITING (details and numbers in FINDINGS.md):
+ *   - The intended design is EGYPTIAN math for all weight work: a small lookup table, doubling,
+ *     adding and subtracting, with NO times tables. That is deliberate; do not "correct" it to a
+ *     standard format. This file does not follow it yet: the table only gives each digit's value
+ *     and the rest is ordinary float multiply (fmadd). It is to be replaced.
+ *   - A separate exact base-5 Egyptian test engine ran a real layer in 2.52 ms (1 thread) and
+ *     0.63 ms (8 threads), against 2.88 / 0.73 ms for this file's rounded base-3 D=4.
+ *   - What made it work: each weight keeps its OWN power-of-two shift, so four base-5 digits hold
+ *     any normal BF16 weight exactly. One shared shift per row needed 34 digit layers.
+ *   - OMP_NUM_THREADS=1 in the environment silently holds this library to one core (about 4 times
+ *     slower here than with 8 threads). It must be set before the process starts.
  */
 #include <stdint.h>
 #include <stddef.h>

@@ -20,6 +20,13 @@ Capabilities:
        attachment of stackable zero-initialized LoRA shards AND physical SiLU hidden-neuron
        expansion banks, anti-forgetting shard freezing, live online AdamW learning strictly
        on unfrozen grown parameters, and episodic-memory-to-parameter consolidation!
+
+WORK IN PROGRESS - KNOWN GAP (measured 2026-12-30, see FINDINGS.md):
+  Lossless .lqs copies are exact on disk but do NOT run in base 3 or 5. Loading one turns every
+  weight into an ordinary 32-bit float (0 of 56 layers packed; 256 MB in memory for a 128 MB F16
+  model). Only the packed .lqp settings (D=1..4) run packed. The intended fix is a lossless
+  running path that computes straight from the exact digits with Egyptian math (table, doubling,
+  add, subtract). Do not "fix" this by unpacking to a different float format.
 """
 from __future__ import annotations
 

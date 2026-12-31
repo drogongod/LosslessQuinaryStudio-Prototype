@@ -20,6 +20,9 @@ Tab 2 — Chat, Memory & Growth (Zero-Torch Instant Inspector + Launcher):
   Taught Memories (consolidated vs. pending sleep), Saved Turns, and Sleep Cycle count.
 - Lets the user add new continual memories directly (Lucy-R22 skip_idx rollback-guarded).
 - One-click actions: Launch Live Chat, Run Sleep Consolidation (--sleep-only), Verify Seed (--verify-seed).
+
+WORK IN PROGRESS (see FINDINGS.md): the "Lossless Exact" stop is exact storage only. Today such a
+copy is unpacked to 32-bit floats when it runs, so it needs more memory than the original model.
 """
 from __future__ import annotations
 
