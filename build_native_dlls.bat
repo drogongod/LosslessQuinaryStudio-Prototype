@@ -23,6 +23,9 @@ if errorlevel 1 (
     echo [CPU] Built native\studio_runtime_cpu.dll OK.
 )
 
+echo [EGYPT] Building the exact Egyptian engine...
+where gcc >nul 2>nul && call "%~dp0experimental\egyptian_base5\build.bat"
+
 where nvcc >nul 2>nul
 if errorlevel 1 (
     echo [CUDA] nvcc not found on PATH; skipping optional studio_runtime_cuda.dll.

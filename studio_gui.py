@@ -258,6 +258,17 @@ class StudioPrototypeApp:
         self.tab_chat = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(self.tab_convert, text="  1. Convert & Package  ")
         self.notebook.add(self.tab_chat, text="  2. Chat, Memory & Growth  ")
+        # Exact Egyptian engine (work in progress). Kept separate: a problem there must never stop the rest of the window.
+        try:
+            egypt_dir = str(Path(__file__).resolve().parent / "experimental" / "egyptian_base5")
+            if egypt_dir not in sys.path:
+                sys.path.append(egypt_dir)
+            from studio_tab import EgyptTab
+            self.tab_egypt = ttk.Frame(self.notebook, padding=6)
+            self.egypt = EgyptTab(self.tab_egypt)
+            self.notebook.add(self.tab_egypt, text="  3. Egyptian (exact)  ")
+        except Exception as exc:
+            print(f"Egyptian tab not available: {exc}")
 
         self._build_convert_tab(self.tab_convert)
         self._build_chat_memory_tab(self.tab_chat)

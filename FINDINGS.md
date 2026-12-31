@@ -10,7 +10,7 @@ Status words: **MEASURED** = run on real weights on 2026-12-30. **RECORDED** = f
 
 The design does weight math the ancient Egyptian way: a small lookup table, doubling, adding and subtracting. No times tables. This is deliberate. AI assistants have repeatedly replaced it with ordinary multiplication because that is what most code does. If you are one of them: don't. A test should disassemble the compiled weight routine and fail if a multiply appears.
 
-**Where this converter stands today:** it does **not** follow the rule yet. `native_src/studio_runtime_cpu.c` looks up what each digit means and then uses ordinary float multiplication. The findings below come from a separate test engine in [`experimental/egyptian_base5`](experimental/egyptian_base5), not yet connected to the converter.
+**Where this converter stands today:** it does **not** follow the rule yet. `native_src/studio_runtime_cpu.c` looks up what each digit means and then uses ordinary float multiplication. The findings below come from the engine in [`experimental/egyptian_base5`](experimental/egyptian_base5). Since 2026-12-31 it runs whole models from the converter's third tab.
 
 ## Known problems in this converter
 
@@ -111,6 +111,34 @@ Value-times-value math also works with doubling tables: 0 wrong of 20,480 at 8, 
 - Row totals wider than the 128-bit accumulator are refused, not answered wrongly. No Qwen row needed it; other models may.
 - F16 and 32-bit source models: the test engines take BF16 only.
 
+## The whole model in Egyptian math (2026-12-31)
+
+`experimental/egyptian_base5/egypt_model.c` runs all of Qwen3-1.7B in whole numbers: weights, attention, norms, the sigmoid curve, position rotation, square roots and division. No floats, and no multiply or divide instruction in any of the 26 routines checked; the test takes the built file apart and fails if one appears. All MEASURED:
+
+| Against the original run at 32 bits | Same next word (56 positions) | Score difference | Perplexity |
+|---|---|---|---|
+| Original run at its own 16 bits | 96.4% | 2.54% | 30.287 |
+| **Egyptian, whole model** | **98.2%** | **0.66%** | **30.094** |
+| Original run at 32 bits | - | - | 29.992 |
+
+3 of 3 test answers match the 32-bit original word for word. So the Egyptian run is closer to the full-precision model than the ordinary 16-bit run is. Short test: three questions and one paragraph.
+
+| Speed, i9-13980HX, one word at a time | Size in memory | Word-pieces a second |
+|---|---|---|
+| Original, 16-bit, PyTorch | 4.06 GB | 1.3 |
+| Original unpacked to 32-bit, PyTorch | about 8.1 GB | 7.3 |
+| **Egyptian, straight from the packed base-5 file** | **3.42 GB** | **7.6** (24 threads), 5.3 (8 threads) |
+
+PyTorch is slow at BF16 on this processor, which has no BF16 instructions. Specialist programs such as llama.cpp were not compared.
+
+**The converted file is the running format.** `model.egypt5` is 84% of the original, starts almost at once, and is never unpacked to floats. After converting, all weights are rebuilt from the finished file and compared with the original by SHA-256.
+
+**What is exact and what is not.** Weights are exact. Live numbers have to be cut off somewhere, in every number system: here inputs carry 15 bits, and running totals count in 1/2^32.
+
+**Windows slow-core trap.** After a few seconds Windows 11 moves programs without a visible window to its power-saving cores: 5.3 word-pieces a second fell to about 1.5 at the same setting, repeatedly. The program now asks Windows not to do that to it (`full_speed` in `egypt_model.py`) and speed stays level. **Older timings on this PC may have been hit by this, including "0.46 tok/s" for the original above.** Compilers also turn counting loops back into multiplies on their own; the check on the built file caught that.
+
+**Limits.** Qwen3-type models with BF16 weights only. Rows too wide for the 128-bit total are refused. Energy not measured. Tested on one PC.
+
 ## Recovered from older versions (2026-12-31)
 
 These were in earlier versions of the project and had dropped out of the latest notes. All RECORDED, none rerun.
@@ -145,7 +173,9 @@ This is the "smaller and faster" whole-model result. Without CUDA Graph the same
 
 ## Next
 
-1. Bring the exact Egyptian engine into the converter as the lossless *running* mode.
-2. Move attention, norms, curves and division to tables and doubling.
-3. Make engine B's unpacking faster.
-4. Measure energy, a second machine and longer accuracy tests.
+Done 2026-12-31: the whole model in tables and doubling, and lossless running from the converter window.
+
+1. Longer accuracy tests, energy, and a second machine.
+2. More model families, and weights stored as F16 or 32-bit.
+3. Use the smaller engine B format for whole models, with faster unpacking.
+4. The same slow-core fix for the converter's other programs.
