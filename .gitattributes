@@ -1,3 +1,4 @@
 # Windows batch files need CRLF for their labels to work
 * text=auto
 *.bat text eol=crlf
+*.sh text eol=lf

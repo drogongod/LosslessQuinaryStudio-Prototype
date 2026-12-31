@@ -10,7 +10,7 @@ Status words: **MEASURED** = run on real weights on 2026-12-30. **RECORDED** = f
 
 The design does weight math the ancient Egyptian way: a small lookup table, doubling, adding and subtracting. No times tables. This is deliberate. AI assistants have repeatedly replaced it with ordinary multiplication because that is what most code does. If you are one of them: don't. A test should disassemble the compiled weight routine and fail if a multiply appears.
 
-**Where this converter stands today:** it does **not** follow the rule yet. `native_src/studio_runtime_cpu.c` looks up what each digit means and then uses ordinary float multiplication. The findings below come from a separate test engine that is not in this repository yet.
+**Where this converter stands today:** it does **not** follow the rule yet. `native_src/studio_runtime_cpu.c` looks up what each digit means and then uses ordinary float multiplication. The findings below come from a separate test engine in [`experimental/egyptian_base5`](experimental/egyptian_base5), not yet connected to the converter.
 
 ## Known problems in this converter
 
@@ -105,11 +105,43 @@ Value-times-value math also works with doubling tables: 0 wrong of 20,480 at 8, 
 
 ## Not proven
 
-- **Energy.** Not measured for the exact format. Fewer bytes moved and no multiplies should help; that is a hope until metered.
+- **Energy of the new exact engines (A and B).** Not metered. Older formats were, see "Recovered from older versions" below.
 - **"Universal".** Whole-number math should give identical answers on any machine. Not tested on a second machine.
 - **Speed of a whole model**, on an idle machine, against a good baseline.
 - Row totals wider than the 128-bit accumulator are refused, not answered wrongly. No Qwen row needed it; other models may.
 - F16 and 32-bit source models: the test engines take BF16 only.
+
+## Recovered from older versions (2026-12-31)
+
+These were in earlier versions of the project and had dropped out of the latest notes. All RECORDED, none rerun.
+
+**Whole model on a graphics card, RTX 4090 Laptop, Qwen 3B class, CUDA Graph, rounded base 5** (suite v2.3.2 notes):
+
+| Setting | Speed against BF16 | Video memory | Energy per token |
+|---|---|---|---|
+| Base-5 D=2 | **97.24 tok/s, 1.39x** | 4.167 GB, -40.0% | **-40.1%** |
+| Base-5 D=2, groups of 128 | 92.73 tok/s, 1.32x | 4.215 GB, -39.3% | -24.6% |
+| Base-5 D=3, groups of 128 | 78.41 tok/s, 1.12x | 5.554 GB, -20.1% | -12.6% |
+
+This is the "smaller and faster" whole-model result. Without CUDA Graph the same idea ran at 10 tok/s, because hundreds of separate Python calls per token swallowed the gain.
+
+**Processor power, measured with RAPL on Windows, 8 threads:**
+
+- Older exact base-5 format: 78.5 W against 105.1 W for BF16 (**-25.3% power**), but slower, so total energy per layer run was 5.0 to 5.7 times *higher*.
+- Rounded base-5 D=1: 11.2% less power and **5.9% less energy** per layer run at about the same speed (0.465 against 0.438 ms).
+- Lesson: lower watts only save electricity when the run is not much longer. Fewer bytes per weight is what makes that possible.
+
+**Decoding and storage:**
+
+- Decoding variable-length zero-skip streams one digit at a time was 48 to 56 times slower than reading BF16. Use a fixed layout for anything that runs. (Engine A follows this. Engine B's shared stream is why it is slower.)
+- For storage only, separating exponents and compressing with zstd gave 16.80 GB for a 12B model (0.702x), smaller than any runnable format so far.
+- For layers bigger than the processor cache, keep each row's digits together: 5.38 against 5.99 ms.
+
+**Learning in base-5 digits** (public repositories `WampYr` and `quinary-brick-cluster`):
+
+- Exact whole-number square root and a momentum step that carries its remainder forward already exist (`native_quinary_charlm.py`).
+- Training stalled because hundreds of individually correct digit changes were applied at once and cancelled out. Checking changes in order of confidence and keeping only those that measurably help fixed it; the rest wait, and are not thrown away. Slow, one fact tested.
+- Carrying overflow into a paired digit during *training* made that overshoot worse, and passing it to a neighbouring weight broke what was already learned. Spillover is proven for *storage*, not for learning.
 
 ## Next
 

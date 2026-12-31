@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 native/
+*.dll
+*.so
+experimental/**/_logits_*.npy
+experimental/**/talk_*.json

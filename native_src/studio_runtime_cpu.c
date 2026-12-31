@@ -28,7 +28,7 @@
  *     adding and subtracting, with NO times tables. That is deliberate; do not "correct" it to a
  *     standard format. This file does not follow it yet: the table only gives each digit's value
  *     and the rest is ordinary float multiply (fmadd). It is to be replaced.
- *   - A separate exact base-5 Egyptian test engine ran a real layer in 2.52 ms (1 thread) and
+ *   - The exact base-5 test engine in experimental/egyptian_base5 ran a real layer in 2.52 ms (1 thread) and
  *     0.63 ms (8 threads), against 2.88 / 0.73 ms for this file's rounded base-3 D=4.
  *   - What made it work: each weight keeps its OWN power-of-two shift, so four base-5 digits hold
  *     any normal BF16 weight exactly. One shared shift per row needed 34 digit layers.
