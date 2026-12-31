@@ -320,7 +320,7 @@ EXPORT int egypt_whole(const Model *m, void *start, void *step) {            /* 
 }
 static int all_there(const Model *m) { return whole.m == m && (m->head.small ? m->head.small->card != NULL : m->head.card && m->head.there == m->head.S); }      /* the output table too */
 typedef struct { Model *m; int word; i64 *logits; int best, failed, left, e; } Step;       /* best: -1 = only the likeliest word is wanted; left: the card is done, the output table is still to do (its inputs: e) */
-static int16_t *inputs(const Model *m) { size_t big = (size_t)(m->inner > m->hidden ? m->inner : m->hidden) + 8192; return (int16_t *)(m->work + (big << 2) + big + big + big); }
+static int16_t *inputs(const Model *m) { size_t big = (size_t)(m->inner > m->hidden ? m->inner : m->hidden) + 8192; return (int16_t *)(m->work + hide((i64)(big << 3)) - big); }
 static void lead_tail(void *arg) {
     Step *o = arg; Model *m = o->m; int16_t *s = inputs(m);
     if (o->left) { memset(s + m->hidden, 0, 256); feed((const Mat *[]){&m->head}, &o->logits, 1, s, o->e); }

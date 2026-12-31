@@ -44,6 +44,8 @@ typedef __int128 i128; typedef unsigned __int128 u128; typedef int64_t i64;
 typedef struct { const uint8_t *blocks, *top, *spill, *deep; const i64 *spillat, *deepat; const int16_t *base, *low; int32_t M, K, S, C; void *card; i64 there; const struct Small *small; } Mat;   /* card: copy of the first `there` strips on the graphics card, or NULL */
 
 /* halve one, double the other, keep the rows that count */
+/* Newer compilers fold doublings and additions back into one multiply. They cannot see through this, so what is written is what runs. */
+static inline __attribute__((always_inline)) i64 hide(i64 x) { __asm__("" : "+r"(x)); return x; }
 EXPORT __attribute__((noinline)) i64 eg_mul(i64 a, i64 b) {
     uint64_t m = b < 0 ? 0 - (uint64_t)b : (uint64_t)b, s = 0, x = (uint64_t)a;
     while (m) { s += x << __builtin_ctzll(m); m &= m - 1; }
@@ -348,14 +350,14 @@ static void do_back(void *a, int j) {                          /* round the tota
     }
 }
 static void run(const Mat *const *m, i64 *const *y, int n, const int16_t *q, int e) {
-    Mat part[16]; const Mat *here[8], *there[8]; i64 *yh[8], *yt[8]; void *h[8]; int a = 0, b = 0, p = 0, sums = 0;
+    Mat part[16], *spare = part; const Mat *here[8], *there[8]; i64 *yh[8], *yt[8]; void *h[8]; int a = 0, b = 0, sums = 0;
     for (int i = 0; i < n; i++) {
         const Mat *w = m[i]; int s = (int)w->there;
         if (!card_begin || !w->card) { here[a] = w; yh[a++] = y[i]; continue; }
         h[b] = w->card; yt[b] = y[i]; sums += (s + 31) >> 5;
         if (s == w->S) { there[b++] = w; continue; }
-        Mat *t = part + p++, *r = part + p++; *t = *w; t->S = s; t->M = s << 5; there[b++] = t;          /* the card's strips, and the rest for the processor */
-        i64 skip = eg_mul(s, w->K), first = eg_mul(s, w->C); *r = *w; r->S -= s; r->M -= s << 5; r->blocks += (skip << 5) + (skip << 3); r->top += skip >> 6; r->spillat += first; r->deepat += first; r->base += s; r->low += s;
+        Mat *t = spare++, *r = spare++; *t = *w; t->S = s; t->M = s << 5; there[b++] = t;          /* the card's strips, and the rest for the processor */
+        i64 skip = eg_mul(s, w->K), first = eg_mul(s, w->C); *r = *w; r->S -= s; r->M -= s << 5; r->blocks += hide(skip << 5) + (skip << 3); r->top += skip >> 6; r->spillat += first; r->deepat += first; r->base += s; r->low += s;
         here[a] = r; yh[a++] = y[i] + ((i64)s << 5);
     }
     if (b) card_begin(b, h, q, m[0]->K);

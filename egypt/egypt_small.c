@@ -98,7 +98,7 @@ static inline __attribute__((always_inline)) void group(const uint8_t *d, const 
     for (int k = 0; k < 4; k++) { _mm256_storeu_si256((__m256i *)(out + 4 * k), big[2*k]); _mm256_storeu_si256((__m256i *)(out + 16 + 4 * k), big[2*k+1]); } \
 }
 STRIP(strip31, 3, 1, 672) STRIP(strip32, 3, 2, 1312) STRIP(strip51, 5, 1, 672) STRIP(strip52, 5, 2, 1312)
-static inline i64 group_at(const Small *m, i64 n) { return (n << 5) + (n << 9) + (n << 7) + (m->planes == 2 ? (n << 9) + (n << 7) : 0); }   /* n x 672 or n x 1312 */
+static inline i64 group_at(const Small *m, i64 n) { i64 a = hide((n << 9) + hide(n << 7)); return hide(n << 5) + a + (m->planes == 2 ? a : 0); }   /* n x 672 or n x 1312 */
 /* Halve each group's inputs until its largest is small enough for the 16-bit table; remember how often. */
 #define SMALLTOP 1023
 static int halve(const int16_t *x, int16_t *o, int n) {
