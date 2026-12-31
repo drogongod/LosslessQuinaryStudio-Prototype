@@ -1,6 +1,6 @@
 # Changes
 
-## 1.1.0 (not released yet)
+## 1.1.0 (2026-12-31)
 - Two new lossy sizes next to Lossless: **Small** (two ternary digits a weight, about a fifth of the size) and **Tiny** (one base-5 digit). Choose them in the Convert tab. Making them needs PyTorch, running them does not.
 - The whole model now runs on the graphics card, not only the weight tables: Qwen3-1.7B lossless from about 38 to about 71 word-pieces a second, Gemma 4 12B from about 7 to 10.6. The answers are the same whole numbers as before.
 - All 48 layers of the lossless Gemma 4 12B fit on a 16 GB card.
