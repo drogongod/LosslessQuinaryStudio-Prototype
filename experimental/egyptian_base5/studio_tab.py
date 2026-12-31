@@ -11,7 +11,7 @@ class EgyptTab:
         for r,(t,v) in enumerate((('Original model folder',s.src),('New empty folder',s.dst))):
             ttk.Label(a,text=t,width=22).grid(row=r,column=0,sticky=tk.W); ttk.Entry(a,textvariable=v).grid(row=r,column=1,sticky=tk.EW,pady=2); ttk.Button(a,text='Browse...',command=lambda v=v:s.pick(v)).grid(row=r,column=2,padx=4)
         s.go=ttk.Button(a,text='Convert and check every weight',command=s.convert); s.go.grid(row=2,column=1,sticky=tk.W,pady=4)
-        ttk.Label(a,text='Takes Qwen3-type models stored as BF16. Result is about 84% of the original size.').grid(row=3,column=0,columnspan=3,sticky=tk.W)
+        ttk.Label(a,text='Takes Qwen3-type models stored as BF16. Result is about 57 to 68% of the original size.').grid(row=3,column=0,columnspan=3,sticky=tk.W)
         b=ttk.LabelFrame(parent,text=' Chat: runs straight from the base-5 file, whole-number math only, no graphics card ',padding=8); b.pack(fill=tk.BOTH,expand=True,pady=6)
         f=ttk.Frame(b); f.pack(fill=tk.X); ttk.Label(f,text='Converted folder',width=22).pack(side=tk.LEFT); ttk.Entry(f,textvariable=s.model).pack(side=tk.LEFT,fill=tk.X,expand=True)
         ttk.Button(f,text='Browse...',command=lambda:s.pick(s.model)).pack(side=tk.LEFT,padx=4); s.load=ttk.Button(f,text='Load',command=s.toggle); s.load.pack(side=tk.LEFT)

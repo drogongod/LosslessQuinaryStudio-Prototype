@@ -131,13 +131,37 @@ Value-times-value math also works with doubling tables: 0 wrong of 20,480 at 8, 
 
 PyTorch is slow at BF16 on this processor, which has no BF16 instructions. Specialist programs such as llama.cpp were not compared.
 
-**The converted file is the running format.** `model.egypt5` is 84% of the original, starts almost at once, and is never unpacked to floats. After converting, all weights are rebuilt from the finished file and compared with the original by SHA-256.
+**The converted file is the running format.** `model.egypt5` starts almost at once, and is never unpacked to floats. After converting, all weights are rebuilt from the finished file and compared with the original by SHA-256.
 
 **What is exact and what is not.** Weights are exact. Live numbers have to be cut off somewhere, in every number system: here inputs carry 15 bits, and running totals count in 1/2^32.
 
 **Windows slow-core trap.** After a few seconds Windows 11 moves programs without a visible window to its power-saving cores: 5.3 word-pieces a second fell to about 1.5 at the same setting, repeatedly. The program now asks Windows not to do that to it (`full_speed` in `egypt_model.py`) and speed stays level. **Older timings on this PC may have been hit by this, including "0.46 tok/s" for the original above.** Compilers also turn counting loops back into multiplies on their own; the check on the built file caught that.
 
 **Limits.** Qwen3-type models with BF16 weights only. Rows too wide for the 128-bit total are refused. Energy not measured. Tested on one PC.
+
+## Smaller and faster with nothing lost: the tight format (2026-12-31)
+
+`experimental/egyptian_base5/egypt5t.c` replaces engine A under the whole model. All MEASURED on Qwen3-1.7B, i9-13980HX:
+
+| | File | Of the original | Word-pieces a second, 24 / 8 threads |
+|---|---|---|---|
+| Original | 4.06 GB | 100% | see the table above |
+| Engine A | 3.42 GB | 84% | 7.6 / 5.3 |
+| **Tight format** | **2.32 GB** | **57%** | **12.4 / 7.6** |
+
+Every weight matches the original by SHA-256, and 2,886,784 output numbers (19 word-pieces x 151,936 scores) are identical to engine A's, so all accuracy results above still hold. Totals were also checked against exact big-number arithmetic, including the largest possible ones.
+
+Where the room was:
+
+1. **The word table was stored twice.** This model's file holds the same table as input and as output, byte for byte. One copy is enough: 15% of the file. That part is not a base-5 gain. Against a file with one copy (3.44 GB) the tight format is 67%.
+2. **The top digit is free.** An ordinary BF16 weight is a sign and a size 128 to 255. That is a top base-5 digit (1 or 2) times 125, plus three digits. Three digits are 125 codes, and 7 bits hold 128. The 128 sizes fit the 125 codes plus the three spare ones exactly once each, so sign and all four digits take one byte.
+3. **Common shifts are short.** The three most common shifts take 2 bits, the next three 4, the rarest two 6. The extra bits spill into a shared stream. Total: 10.8 bits a weight. The measured floor for these weights, coding digits and shifts separately, is about 10.6.
+
+Where the speed came from:
+
+- **One prepared table per input number**, shared by all rows: 32 weights are looked up at once instead of working digit by digit.
+- **Handing work to threads was the hidden cost.** The standard library (gcc 5.3 OpenMP on Windows) took 0.19 ms to hand out empty work to 24 threads, hundreds of times a word. One team kept for the whole word took speed from about 9 to 12.
+- Tried without gain: keeping library threads awake, reusing scratch memory, fetching weights ahead of time.
 
 ## Recovered from older versions (2026-12-31)
 

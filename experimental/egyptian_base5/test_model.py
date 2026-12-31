@@ -36,11 +36,11 @@ if sys.argv[1]=='math':
             m=re.match(r'[0-9a-f]+ <(.*)>:',l)
             if m: f=m[1]; continue
             x=re.match(r'\s*[0-9a-f]+:\s+(\S+)',l)
-            if x and re.match(r'(eg_|egypt|run|row2|attend|norm|rope|root|fit|two_to|div128|addmul|tofix|ordinary)',f):
+            if x and re.match(r'(eg_|egypt|run|chunk|prepare|do_|lead|share|take_job|together|attend|norm|rope|root|fit|two_to|div128|addmul|tofix|ordinary)',f):
                 seen.add(f)
                 if re.match(r'(imul|mul|idiv|div|v?p?mul|vpmadd|v?div|vfn?m|v?sqrt|v?rcp|v?rsqrt)',x[1]): hit.setdefault(f,set()).add(x[1])
-        allowed={k for k in hit if k.startswith(('ordinary_row','egypt5_pack','egypt5_unpack','egypt5_matvec'))}     # storage and the older test loop, not called while running (unpack below is the inlined copy)
-        check('no multiply or divide anywhere in the running program',not set(hit)-allowed,f'{len(seen)} routines checked; outside the running math: {sorted(allowed)}'); check('detector works','ordinary_row' in hit)
+        allowed={k for k in hit if k.startswith(('ordinary_row','egypt5t_pack','egypt5t_unpack'))}     # storage only, not called while running
+        check('no multiply or divide anywhere in the running program',not set(hit)-allowed,f'{len(seen)} routines checked; outside the running math: {sorted(allowed)}'); check('detector works','ordinary_row' in hit); check('the weight loop itself was looked at',all(any(f.startswith(n) for f in seen) for n in ('chunk','prepare')))
 else:
     from transformers import AutoTokenizer
     F=os.environ['EGYPT_MODEL']; tok=AutoTokenizer.from_pretrained(F); ids=tok(TEXT).input_ids
