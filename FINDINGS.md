@@ -87,8 +87,12 @@ Qwen3-1.7B, **all** weight matrices run exactly by engine A in Egyptian math (0 
 
 | Numbers flowing in | Same next word | Identical answers | Perplexity (original 30.29) |
 |---|---|---|---|
-| 8-bit | 75.0% | 1 of 3 | 29.74 |
-| 15-bit (two passes) | **98.2%** | **3 of 3** | 29.87 |
+| 8-bit | 73.2% | 1 of 3 | 52.15 |
+| 15-bit (two passes) | **98.2%** | **3 of 3** | 29.97 |
+
+Engine B gave exactly the same results as engine A.
+
+Corrected 2026-12-31: the first version of this table (75.0% / 29.74 and 98.2% / 29.87) came from a test script that slightly rounded negative totals when turning them into decimals. Join a two-part 128-bit total as *signed* halves. The engines themselves were exact all along.
 
 So the weights are exact and the remaining differences come from rounding the *inputs*. This is a small test: 55 predictions and three short prompts. Still ordinary math in it: attention's value-times-value step, norms, curves, position math and the conversions around each layer.
 
