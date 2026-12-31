@@ -1,5 +1,5 @@
 # Copyright (c) Jonathan David Wint. PolyForm Noncommercial 1.0.0; commercial use needs a paid license (see LICENSE at the repository root).
-"""Runs a Qwen3-type BF16 model entirely in Egyptian whole-number math (egypt_model.c).
+"""Runs Qwen3- and Gemma-4-type BF16 models entirely in Egyptian whole-number math (egypt_model.c).
 Python here only loads files, hands over whole numbers and prints words; it does no model math."""
 import os,sys,glob,json,time,shutil,hashlib,ctypes as C,numpy as np
 THREADS=min(24,os.cpu_count() or 1); HERE=os.path.dirname(os.path.abspath(__file__)); EXT='.dll' if os.name=='nt' else '.so'
@@ -7,8 +7,8 @@ L=C.CDLL(HERE+'/egypt_model'+EXT); L.egypt5t_begin()
 P=C.c_void_p; I=C.c_int32; p=lambda a:a.ctypes.data_as(P).value
 class Mat(C.Structure): _fields_=[(n,P) for n in 'blocks top spill deep spillat deepat base low'.split()]+[(n,I) for n in 'M K S C'.split()]
 class NormW(C.Structure): _fields_=[('sig',P),('down',P),('top',I),('n',I)]
-class Layer(C.Structure): _fields_=[(n,Mat) for n in 'q k v o gate up down'.split()]+[(n,NormW) for n in 'n1 n2 qn kn'.split()]
-class Model(C.Structure): _fields_=[('layer',P),('embed',Mat),('head',Mat),('last',NormW)]+[(n,I) for n in 'layers heads kv dim hidden inner vocab maxlen theta threads'.split()]+[('eps',C.c_int64),('pos',I),('copies',I)]+[(n,P) for n in 'sigmoid angle step kc vc ke ve'.split()]+[('scale',C.c_int64),('work',P)]
+class Layer(C.Structure): _fields_=[(n,Mat) for n in 'q k v o gate up down'.split()]+[(n,NormW) for n in 'n1 n2 qn kn vn after1 after2'.split()]+[(n,I) for n in 'kv dim kind window shrink shrinkdown'.split()]
+class Model(C.Structure): _fields_=[('layer',P),('embed',Mat),('head',Mat),('last',NormW)]+[(n,I) for n in 'layers heads hidden inner vocab maxlen threads gelu'.split()]+[(n,I*2) for n in 'theta span turning'.split()]+[(n,I) for n in 'rootscale cap wordscale spare'.split()]+[('eps',C.c_int64),('pos',I),('spare2',I)]+[(n,P) for n in 'curve angle step kc vc ke ve'.split()]+[('scale',C.c_int64*2),('word',C.c_int64),('cap2',C.c_int64),('work',P)]
 def full_speed(on=True):
     """Windows 11 parks windowless programs on the slow power-saving cores. Ask it not to, for this program only."""
     if os.name!='nt': return
@@ -36,50 +36,57 @@ def read(path):
     m=np.memmap(path,np.uint8,'r'); at=(8+n+63)//64*64
     if len(m)!=at+h['bytes']: raise SystemExit('the converted file is cut short or damaged')
     return h,{k:np.frombuffer(m,d,int(np.prod(q)),at+o).reshape(q) for k,(d,q,o) in h['parts'].items()}
+def bf16_parts(u):
+    """Sign x size and exponent of ordinary BF16 numbers, as whole numbers."""
+    u=u.astype(np.int64); e=(u>>7)&255; m=np.where(e>0,(u&127)|128,u&127); return np.where(u>>15,-m,m),np.maximum(e,1)
+def design(c):
+    """What the engine needs to know about a model, from its config.json. Refuses designs it does not know."""
+    stop=lambda why: (_ for _ in ()).throw(SystemExit('Only plain Qwen3-type and Gemma-4-type models are supported so far ('+why+').'))
+    if c.get('model_type')=='qwen3':
+        rope=c.get('rope_scaling') or {}; theta=c.get('rope_theta') or (c.get('rope_parameters') or {}).get('rope_theta'); d=c['head_dim']
+        if c['hidden_act']!='silu' or c.get('attention_bias') or c.get('use_sliding_window') or rope.get('rope_type','default')!='default': stop('unusual settings')
+        return dict(c=c,pre='model.',gemma=False,layers=[(c['num_key_value_heads'],d,0,0)]*c['num_hidden_layers'],theta=(int(theta),0),span=(d,0),turning=(d//2,0))
+    if c.get('model_type') in ('gemma4_unified','gemma4','gemma4_text','gemma4_unified_text'):
+        t=c.get('text_config') or c; r=t['rope_parameters']; f,w=r['full_attention'],r['sliding_attention']; d,g=t['head_dim'],t.get('global_head_dim') or t['head_dim']
+        if t['hidden_activation']!='gelu_pytorch_tanh' or t.get('attention_bias') or t.get('enable_moe_block') or t.get('num_kv_shared_layers') or t.get('hidden_size_per_layer_input') or not t.get('attention_k_eq_v') or w['rope_type']!='default' or f['rope_type']!='proportional' or f.get('factor',1)!=1 or t.get('use_bidirectional_attention')=='all': stop('this Gemma has extra parts')
+        cap=t.get('final_logit_softcapping') or 0
+        if cap!=int(cap): stop('unusual score cap')
+        return dict(c=t,pre='model.language_model.' if 'text_config' in c else 'model.',gemma=True,cap=int(cap),layers=[(t['num_global_key_value_heads'],g,1,0) if k=='full_attention' else (t['num_key_value_heads'],d,0,t['sliding_window']) for k in t['layer_types']],
+            theta=(int(w['rope_theta']),int(f['rope_theta'])),span=(d,g),turning=(d//2,int(f.get('partial_rotary_factor',1)*g//2)))
+    stop('this one is '+str(c.get('model_type')))
+def needed(D):
+    """Name of every table and norm the engine runs."""
+    a='self_attn.'; tab=[a+x for x in ('q_proj','k_proj','v_proj','o_proj')]+['mlp.gate_proj','mlp.up_proj','mlp.down_proj']; g=D['gemma']
+    nor=['input_layernorm','pre_feedforward_layernorm' if g else 'post_attention_layernorm',a+'q_norm',a+'k_norm']+(['post_attention_layernorm','post_feedforward_layernorm'] if g else [])
+    q=lambda i,x:f"{D['pre']}layers.{i}.{x}"; L=range(len(D['layers']))
+    T=[D['pre']+'embed_tokens.weight']+[q(i,x)+'.weight' for i in L for x in tab if not (x==a+'v_proj' and g and D['layers'][i][2])]
+    return T,[D['pre']+'norm.weight']+[q(i,x)+'.weight' for i in L for x in nor]+[q(i,'layer_scalar') for i in L if g]
 class Egypt:
     def __init__(s,folder,maxlen=512,threads=8):
-        s.saved={}; s.info={}; s.parts=None
-        if os.path.exists(folder+'/'+NAME): s.head,s.parts=read(folder+'/'+NAME)
-        if not s.parts: import torch; from safetensors import safe_open
-        c=json.load(open(folder+'/config.json')); s.cfg=c; s.keep=[]; s.bytes=0; s.weights=0
-        rope=c.get('rope_scaling') or {}; theta=c.get('rope_theta') or (c.get('rope_parameters') or {}).get('rope_theta')
-        if c['model_type']!='qwen3' or c['hidden_act']!='silu' or c.get('attention_bias') or c.get('use_sliding_window') or rope.get('rope_type','default')!='default': raise SystemExit('Only plain Qwen3-type models are supported so far.')
-        W={}
-        for f in [] if s.parts else sorted(glob.glob(folder+'/*.safetensors')):
-            h=safe_open(f,'pt'); W.update({k:h for k in h.keys()})
-        def raw(n):
-            t=W[n].get_tensor(n)
-            if t.dtype!=torch.bfloat16: raise SystemExit(f'{n} is {t.dtype}; this engine takes BF16 weights only.')
-            s.weights+=t.numel(); return t.view(torch.int16).numpy().view(np.uint16)
+        if not os.path.exists(folder+'/'+NAME): raise SystemExit('this folder holds no converted model: '+folder)
+        s.head,s.parts=read(folder+'/'+NAME); D=design(json.load(open(folder+'/config.json'))); c=D['c']; s.cfg=c; s.keep=[]; s.bytes=0; s.weights=0; done={}; q='self_attn.'
         def hold(a): s.keep.append(a); return p(a)
-        def keep(n,**a): s.saved.update({n+'|'+k:v for k,v in a.items()})
-        def old(n): return {k:s.parts[n+'|'+k] for k in (KEYS if n+'|blocks' in s.parts else ('sig','down'))}
         def mat(n):
-            if s.parts:
-                n=s.head['same'].get(n,n)
-                if n in done: return done[n]
-                a=old(n); M,k,K=s.head['shapes'][n]
-            else:
-                u=raw(n); M,k=u.shape; d=hashlib.sha256(np.ascontiguousarray(u)).hexdigest(); s.info[n]=[M,k,shape(M,k)[1],d]
-                if d in done: s.same[n]=done[d][0]; s.weights-=M*k; return done[d][1]
-                try: a=pack(u)
-                except SystemExit as e: raise SystemExit(f'{n}: {e}')
-                keep(n,**a)
-            s.keep.append(a); s.bytes+=sum(v.nbytes for v in a.values()); t=table(a,M,k)
-            if s.parts: s.weights+=M*k; done[n]=t
-            else: done[d]=(n,t)
-            return t
-        def norm(n):
-            if s.parts: a=old(n); s.weights+=a['sig'].size; return NormW(hold(a['sig']),hold(a['down']),s.head['shapes'][n][0],a['sig'].size)
-            u=raw(n).astype(np.int64); e=(u>>7)&255; m=np.where(e>0,(u&127)|128,u&127); e=np.maximum(e,1); top=int(e.max()); s.bytes+=2*len(u)
-            sig=np.where(u>>15,-m,m).astype(np.int64); down=(top-e).astype(np.int32); keep(n,sig=sig,down=down); s.info[n]=[top,len(u),0,hashlib.sha256(raw(n).tobytes()).hexdigest()]; s.weights-=len(u)
-            return NormW(hold(sig),hold(down),top,len(u))
-        done={}; s.same={}; n=c['num_hidden_layers']; A=(Layer*n)()
-        for i in range(n):
-            a=f'model.layers.{i}.'; q=a+'self_attn.'
-            A[i]=Layer(*[mat(x+'.weight') for x in (q+'q_proj',q+'k_proj',q+'v_proj',q+'o_proj',a+'mlp.gate_proj',a+'mlp.up_proj',a+'mlp.down_proj')],*[norm(x+'.weight') for x in (a+'input_layernorm',a+'post_attention_layernorm',q+'q_norm',q+'k_norm')])
-        E=mat('model.embed_tokens.weight'); H=mat('lm_head.weight') if 'lm_head.weight' in (s.head['shapes'] if s.parts else W) else E; s.keep.append(A)
-        s.m=Model(C.cast(A,P),E,H,norm('model.norm.weight'),n,c['num_attention_heads'],c['num_key_value_heads'],c['head_dim'],c['hidden_size'],c['intermediate_size'],E.M,maxlen,int(theta),threads,round(c['rms_norm_eps']*2**64))
+            n=s.head['same'].get(n,n)
+            if n not in done:
+                a={k:s.parts[n+'|'+k] for k in KEYS}; M,k,_=s.head['shapes'][n]; s.weights+=M*k; s.bytes+=sum(v.nbytes for v in a.values()); s.keep.append(a); done[n]=table(a,M,k)
+            return done[n]
+        def norm(n,size=0):
+            if n is None:
+                if not size: return NormW()
+                sig=np.full(size,128,np.int64); down=np.zeros(size,np.int32); top=127                       # a norm without weights: all ones
+            elif n+'|raw' in s.parts: sig,e=bf16_parts(s.parts[n+'|raw'].reshape(-1)); top=int(e.max()); down=(top-e).astype(np.int32); sig=np.ascontiguousarray(sig); s.weights+=len(sig)
+            else: sig,down,top=s.parts[n+'|sig'],s.parts[n+'|down'],s.head['shapes'][n][0]; s.weights+=sig.size
+            return NormW(hold(sig),hold(down),top,len(sig))
+        A=(Layer*len(D['layers']))()
+        for i,(kv,d,kind,window) in enumerate(D['layers']):
+            a=f"{D['pre']}layers.{i}."; w=lambda x:a+x+'.weight'; g=D['gemma']; sh=(0,0)
+            if g: m,e=bf16_parts(s.parts[a+'layer_scalar|raw'].reshape(-1)); sh=(int(m[0]),134-int(e[0])); assert m[0]>0
+            A[i]=Layer(*[mat(w(x)) if x!=q+'v_proj' or not (g and kind) else Mat() for x in (q+'q_proj',q+'k_proj',q+'v_proj',q+'o_proj','mlp.gate_proj','mlp.up_proj','mlp.down_proj')],
+                norm(w('input_layernorm')),norm(w('pre_feedforward_layernorm' if g else 'post_attention_layernorm')),norm(w(q+'q_norm')),norm(w(q+'k_norm')),norm(None,d if g else 0),
+                norm(w('post_attention_layernorm') if g else None),norm(w('post_feedforward_layernorm') if g else None),kv,d,kind,window,*sh)
+        E=mat(D['pre']+'embed_tokens.weight'); H=mat('lm_head.weight') if 'lm_head.weight' in s.head['shapes'] else E; s.keep.append(A); g=int(D['gemma']); pair=lambda x:(I*2)(*D[x])
+        s.m=Model(C.cast(A,P),E,H,norm(D['pre']+'norm.weight'),len(D['layers']),c['num_attention_heads'],c['hidden_size'],c['intermediate_size'],E.M,maxlen,threads,g,pair('theta'),pair('span'),pair('turning'),1-g,D.get('cap',0),g,0,round(c['rms_norm_eps']*2**64))
         e=L.egypt_start(C.byref(s.m)); assert e==0,('unsupported shape',e)
         s.out=np.empty(E.M,np.int64)
     def close(s):
@@ -97,30 +104,53 @@ class Egypt:
             if w in stop: return
             yield w
 def convert(src,dst,log=print):
-    """Lossless: every weight is unpacked again from the finished file and compared with the original before this says it worked."""
+    """Lossless: every number is unpacked again from the finished file and compared with the original before this says it worked.
+    Works part by part, so a model larger than the free memory can be converted. Parts the engine does not run (pictures, sound) are kept exactly too."""
     if os.path.exists(dst) and os.listdir(dst): raise SystemExit('the output folder is not empty: '+dst)
     if os.path.exists(src+'/'+NAME): raise SystemExit('that model is already converted')
-    log('Packing the weights into base-5 digits...'); m=Egypt(src,maxlen=8); left=[n for n in tensor_names(src) if n not in m.info]
-    if left: raise SystemExit('this model has parts the engine does not know: '+', '.join(left[:4]))
-    parts={}; at=0
-    for k,v in m.saved.items(): parts[k]=[v.dtype.str,list(v.shape),at]; at+=(v.nbytes+63)//64*64
-    h=json.dumps({'kind':KIND,'bytes':at,'same':m.same,'shapes':{n:v[:3] for n,v in m.info.items()},'sha256':{n:v[3] for n,v in m.info.items()},'parts':parts}).encode()
-    os.makedirs(dst,exist_ok=True); t=dst+'/'+NAME+'.part'; log('Writing the file...')
+    import torch; from safetensors import safe_open
+    D=design(json.load(open(src+'/config.json'))); T,N=needed(D); names={}
+    for f in sorted(glob.glob(src+'/*.safetensors')):
+        h=safe_open(f,'pt'); names.update({k:h for k in h.keys()})
+    if 'lm_head.weight' in names: T.append('lm_head.weight')
+    elif not (D['c'].get('tie_word_embeddings',False)): raise SystemExit('this model has no output table')
+    miss=[n for n in T+N if n not in names]
+    if miss: raise SystemExit('this model lacks parts the engine needs: '+', '.join(miss[:4]))
+    spare=[n for n in names if n not in set(T+N)]; strange=[n for n in spare if D['pre']+'layers.' in n]
+    if strange: raise SystemExit('this model has parts the engine does not know: '+', '.join(strange[:4]))
+    parts={}; shapes={}; sha={}; same={}; seen={}; at=0; room=(4096+1100*len(names)+63)//64*64-8
+    os.makedirs(dst,exist_ok=True); t=dst+'/'+NAME+'.part'; log(f'Packing {len(names)} parts into base-5 digits...'); told=time.time()
     with open(t,'wb') as f:
-        f.write(len(h).to_bytes(8,'little')+h); f.write(bytes(-f.tell()%64))
-        for v in m.saved.values(): f.write(memoryview(np.ascontiguousarray(v)).cast('B')); f.write(bytes(-v.nbytes%64))
-    m.close(); del m; log('Checking every weight against the original...'); check(t); os.replace(t,dst+'/'+NAME)
+        f.write(bytes(8+room))                                                   # the list of parts goes here at the end
+        for i,n in enumerate(names):
+            x=names[n].get_tensor(n)
+            if x.dtype!=torch.bfloat16: raise SystemExit(f'{n} is {x.dtype}; this engine takes BF16 weights only.')
+            u=np.ascontiguousarray(x.view(torch.int16).numpy().view(np.uint16)); d=hashlib.sha256(u).hexdigest(); sha[n]=d
+            if n in T or u.ndim==2 and n in spare:
+                M,k=u.shape; shapes[n]=[M,k,shape(M,k)[1]]
+                if d in seen: same[n]=seen[d]; continue
+                try: a=pack(u); seen[d]=n
+                except SystemExit as e:
+                    if n in T: raise SystemExit(f'{n}: {e}')
+                    a={'raw':u}
+            else: shapes[n]=list(u.shape); a={'raw':u}
+            for k,v in a.items(): parts[n+'|'+k]=[v.dtype.str,list(v.shape),at]; f.write(memoryview(np.ascontiguousarray(v)).cast('B')); f.write(bytes(-v.nbytes%64)); at+=(v.nbytes+63)//64*64
+            del x,u,a
+            if time.time()-told>15: told=time.time(); log(f'  {i+1} of {len(names)} parts...')
+        h=json.dumps({'kind':KIND,'bytes':at,'same':same,'shapes':shapes,'sha256':sha,'not_run':spare,'parts':parts}).encode()
+        if len(h)>room: raise SystemExit('too many parts for the list')
+        f.seek(0); f.write(room.to_bytes(8,'little')+h.ljust(room))
+    if spare: log(f'{len(spare)} parts for pictures, sound or other extras are kept exactly, but this engine does not run them.')
+    log('Checking every number against the original...'); check(t); os.replace(t,dst+'/'+NAME)
     for f in os.listdir(src):
         if os.path.isfile(src+'/'+f) and (f.endswith(('.json','.jinja','.model','.txt')) or f.upper().startswith('LICENSE')) and not f.endswith('.index.json'): shutil.copy2(src+'/'+f,dst)
     a=sum(os.path.getsize(f) for f in glob.glob(src+'/*.safetensors')); b=os.path.getsize(dst+'/'+NAME); log(f'Done. {a/1e9:.2f} GB became {b/1e9:.2f} GB ({b/a*100:.0f}%). Every weight matches the original exactly.'); return b
-def tensor_names(src):
-    from safetensors import safe_open
-    return [k for f in sorted(glob.glob(src+'/*.safetensors')) for k in safe_open(f,'np').keys()]
 def check(path):
     h,a=read(path)
-    for n,(M,k,K) in h['shapes'].items():
-        if n+'|sig' in a: g=a[n+'|sig']; e=M-a[n+'|down'].astype(np.int64); v=np.abs(g); w=(np.where(g<0,0x8000,0)|np.where(v>127,e<<7,0)|(v&127)).astype(np.uint16)
-        else: q=h['same'].get(n,n); w=np.empty((M,k),np.uint16); L.egypt5t_unpack(C.byref(table({x:a[q+'|'+x] for x in KEYS},M,k)),P(p(w)),k)
+    for n in h['shapes']:
+        if n+'|raw' in a: w=a[n+'|raw']
+        elif n+'|sig' in a: M=h['shapes'][n][0]; g=a[n+'|sig']; e=M-a[n+'|down'].astype(np.int64); v=np.abs(g); w=(np.where(g<0,0x8000,0)|np.where(v>127,e<<7,0)|(v&127)).astype(np.uint16)
+        else: M,k,_=h['shapes'][n]; q=h['same'].get(n,n); w=np.empty((M,k),np.uint16); L.egypt5t_unpack(C.byref(table({x:a[q+'|'+x] for x in KEYS},M,k)),P(p(w)),k)
         if hashlib.sha256(w).hexdigest()!=h['sha256'][n]: raise SystemExit('NOT EXACT: '+n)
     return len(h['shapes'])
 if __name__=='__main__':

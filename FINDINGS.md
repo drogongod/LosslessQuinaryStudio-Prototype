@@ -137,7 +137,7 @@ PyTorch is slow at BF16 on this processor, which has no BF16 instructions. Speci
 
 **Windows slow-core trap.** After a few seconds Windows 11 moves programs without a visible window to its power-saving cores: 5.3 word-pieces a second fell to about 1.5 at the same setting, repeatedly. The program now asks Windows not to do that to it (`full_speed` in `egypt_model.py`) and speed stays level. **Older timings on this PC may have been hit by this, including "0.46 tok/s" for the original above.** Compilers also turn counting loops back into multiplies on their own; the check on the built file caught that.
 
-**Limits.** Qwen3-type models with BF16 weights only. Rows too wide for the 128-bit total are refused. Energy not measured. Tested on one PC.
+**Limits.** Qwen3- and Gemma-4-type models with BF16 weights only. Rows too wide for the 128-bit total are refused. Energy not measured. Tested on one PC.
 
 ## Smaller and faster with nothing lost: the tight format (2026-12-31)
 
@@ -162,6 +162,25 @@ Where the speed came from:
 - **One prepared table per input number**, shared by all rows: 32 weights are looked up at once instead of working digit by digit.
 - **Handing work to threads was the hidden cost.** The standard library (gcc 5.3 OpenMP on Windows) took 0.19 ms to hand out empty work to 24 threads, hundreds of times a word. One team kept for the whole word took speed from about 9 to 12.
 - Tried without gain: keeping library threads awake, reusing scratch memory, fetching weights ahead of time.
+
+## Gemma 4 12B, exact and running (2026-12-31)
+
+Google's `gemma-4-12B` (base model, not the chat-tuned one), 11.96 billion numbers, i9-13980HX, 24 threads, no graphics card. All MEASURED.
+
+- **23.92 GB became 16.10 GB (67%)** in 5 min 22 s. All 677 parts match the original by SHA-256, picture and sound parts included; those are stored but not run.
+- **1.9 word-pieces a second**, with 16 GB of memory free for the model. The original does not fit in this PC's 32 GB next to normal programs, so its speed was not measured.
+
+| Against the original run at 32 bits | Same next word (57 positions) | Score difference | Perplexity |
+|---|---|---|---|
+| Original at its own 16 bits | 100% | 1.04% | 12.201 |
+| **Egyptian** | **100%** | **0.20%** | **12.203** |
+| Original at 32 bits | - | - | 12.203 |
+
+The engine then wrote 3 x 20 words by itself. Asked afterwards, the 32-bit original would have picked the same word 60 times out of 60. Short test, English only.
+
+New in whole-number math: the GELU curve, two kinds of attention layer (with and without a 1,024-word window), partly turning positions, extra norms, a scale per layer and the tanh cap on final scores. The window was checked on a tiny made-up model (`test_small.py`), not yet on a long real text.
+
+What the bigger model shook out: conversion now goes part by part, so a model larger than free memory can be converted; the compiler had slipped a multiply into the start-up code, caught by the check on the built file.
 
 ## Recovered from older versions (2026-12-31)
 

@@ -5,8 +5,7 @@ from fractions import Fraction
 import egypt_model as E
 L=E.L; bad=[]
 def check(n,ok,info=''): print(('PASS ' if ok else 'FAIL ')+n,info,flush=True); bad.extend([] if ok else [n])
-TEXT="The river was low that summer, so the boys walked across the stones to the old mill. Water is made of hydrogen and oxygen, and it freezes at zero degrees Celsius. In 1969 two astronauts walked on the Moon while a third stayed in orbit above them."
-ASK=('The capital of France is','Two plus three equals','The opposite of hot is')
+from test_words import TEXT,ASK
 if sys.argv[1]=='math':
     from decimal import Decimal,getcontext; getcontext().prec=40; r=np.random.default_rng(1); u=C.c_uint64; hl=lambda v:(u(v>>64),u(v&(2**64-1)))
     L.eg_mul.restype=L.eg_dot.restype=L.eg_pow.restype=L.eg_log2.restype=C.c_int64; L.eg_div.restype=L.eg_root.restype=u

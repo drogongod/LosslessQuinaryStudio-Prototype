@@ -20,6 +20,8 @@ python egypt_chat.py C:\new\empty\folder
 | `egypt5t.c` | The tight weight engine the whole model runs on: about 10.8 bits per weight, and the fastest |
 | `egypt_chat.py`, `studio_tab.py` | Chat, and the tab in the converter window |
 | `test_model.py` | `math` checks every routine and that no multiply or divide is in the built file; `original` then `model` compare whole answers |
+| `test_small.py` | Tiny made-up Gemma against the standard library, attention window included; no download needed |
+| `ref_gemma.py`, `test_gemma.py`, `say_gemma.py`, `check_gemma.py` | Real Gemma 4 against the original, run in that order; the original is loaded one layer at a time |
 | `test_tight.py` | Checks `egypt5t.c` against exact big-number arithmetic |
 | `test_tab.py`, `speed_model.py`, `speed_original.py` | Window test and speed |
 | `egypt5.c` | Earlier engine A: four base-5 digits plus each weight's own shift, about 13.45 bits per weight. |
@@ -41,4 +43,4 @@ Needs an x86-64 processor with AVX2 and BMI2, gcc and objdump on PATH, and Pytho
 
 Files converted before the tight format (kind `EGYPT5_EXACT_1`) must be converted again from the original model.
 
-**Limits:** BF16 weights only. Inputs are 8-bit whole numbers per pass; two passes give 15 bits. Rows too wide for the 128-bit total are refused. Tested on Windows only; `build.sh` is untested. Whole-model runs take plain Qwen3-type models only.
+**Limits:** BF16 weights only. Inputs are 8-bit whole numbers per pass; two passes give 15 bits. Rows too wide for the 128-bit total are refused. Tested on Windows only; `build.sh` is untested. Whole-model runs take plain Qwen3-type and Gemma-4-type (text) models. Pictures and sound parts are stored exactly but not run.
