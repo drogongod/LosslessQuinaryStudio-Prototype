@@ -1002,54 +1002,74 @@ def collect_text_growable_modules(model: Any) -> Dict[str, Any]:
     return out
 
 
-def _instantiate_model_from_config(hf_cfg: Any, torch_dtype: Any) -> Any:
+def _config_has_auto_map(model_files_dir: Path) -> bool:
+    """Return True if local config.json declares custom HuggingFace auto_map code."""
+    cfg_path = Path(model_files_dir) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return isinstance(raw.get("auto_map"), dict) and bool(raw["auto_map"])
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def _instantiate_model_from_config(hf_cfg: Any, torch_dtype: Any, trust_remote_code: bool = False) -> Any:
     """Resolve the model's declared HF architecture directly before touching AutoModel registries.
 
     Avoids `AutoModelForCausalLM.from_config()` error-path full-registry walks that can be
     poisoned by unrelated broken optional packages in a user's Python environment (e.g. xlstm).
+    Automatically honors `trust_remote_code=True` when local `config.json` declares `auto_map`.
     """
     import transformers
 
-    arch_names = list(getattr(hf_cfg, "architectures", None) or [])
-    candidates: List[str] = []
-    for arch in arch_names:
-        if arch not in candidates:
-            candidates.append(arch)
-        if arch.endswith("Model"):
-            stem = arch[: -len("Model")]
-            for suffix in ("ForConditionalGeneration", "ForCausalLM"):
-                c = f"{stem}{suffix}"
-                if c not in candidates:
-                    candidates.append(c)
-        else:
-            for suffix in ("ForConditionalGeneration", "ForCausalLM"):
-                if not arch.endswith(suffix):
-                    c = f"{arch}{suffix}"
+    has_auto_map = bool(getattr(hf_cfg, "auto_map", None))
+    if not (trust_remote_code and has_auto_map):
+        arch_names = list(getattr(hf_cfg, "architectures", None) or [])
+        candidates: List[str] = []
+        for arch in arch_names:
+            if arch not in candidates:
+                candidates.append(arch)
+            if arch.endswith("Model"):
+                stem = arch[: -len("Model")]
+                for suffix in ("ForConditionalGeneration", "ForCausalLM"):
+                    c = f"{stem}{suffix}"
                     if c not in candidates:
                         candidates.append(c)
+            else:
+                for suffix in ("ForConditionalGeneration", "ForCausalLM"):
+                    if not arch.endswith(suffix):
+                        c = f"{arch}{suffix}"
+                        if c not in candidates:
+                            candidates.append(c)
 
-    for cand in candidates:
-        cls = getattr(transformers, cand, None)
-        if cls is None or not isinstance(cls, type):
-            continue
-        try:
-            if hasattr(cls, "_from_config"):
-                return cls._from_config(hf_cfg, torch_dtype=torch_dtype)
-        except TypeError:
+        for cand in candidates:
+            cls = getattr(transformers, cand, None)
+            if cls is None or not isinstance(cls, type):
+                continue
             try:
-                return cls._from_config(hf_cfg)
+                if hasattr(cls, "_from_config"):
+                    return cls._from_config(hf_cfg, torch_dtype=torch_dtype)
+            except TypeError:
+                try:
+                    return cls._from_config(hf_cfg)
+                except Exception:
+                    pass
             except Exception:
                 pass
-        except Exception:
-            pass
-        try:
-            return cls(hf_cfg)
-        except Exception:
-            continue
+            try:
+                return cls(hf_cfg)
+            except Exception:
+                continue
 
     from transformers import AutoModelForCausalLM
 
-    return AutoModelForCausalLM.from_config(hf_cfg, torch_dtype=torch_dtype)
+    try:
+        return AutoModelForCausalLM.from_config(
+            hf_cfg, torch_dtype=torch_dtype, trust_remote_code=trust_remote_code
+        )
+    except TypeError:
+        return AutoModelForCausalLM.from_config(hf_cfg, trust_remote_code=trust_remote_code)
 
 
 class _ByteBatchEncoding(dict):
@@ -1146,10 +1166,292 @@ def select_model_tokenizer(
 
     from transformers import AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(str(model_files_dir), local_files_only=True)
+    use_remote = _config_has_auto_map(Path(model_files_dir))
+    tok = AutoTokenizer.from_pretrained(
+        str(model_files_dir), local_files_only=True, trust_remote_code=use_remote
+    )
     if tok.pad_token_id is None and tok.eos_token_id is not None:
         tok.pad_token_id = tok.eos_token_id
     return tok, False
+
+
+def _extract_rope_theta(cfg: Any, default_theta: float = 10000.0) -> float:
+    """Read RoPE base theta across legacy (`rope_theta`) and newer (`rope_parameters`) HF configs."""
+    if cfg is None:
+        return default_theta
+    rp = getattr(cfg, "rope_parameters", None)
+    if isinstance(rp, dict):
+        if "rope_theta" in rp and rp["rope_theta"] is not None:
+            return float(rp["rope_theta"])
+        for sub in rp.values():
+            if isinstance(sub, dict) and sub.get("rope_theta") is not None:
+                return float(sub["rope_theta"])
+    theta = getattr(cfg, "rope_theta", None)
+    if theta is not None:
+        return float(theta)
+    return default_theta
+
+
+def _compute_standard_rope_inv_freq(
+    dim: int,
+    base_theta: float,
+    device: Any,
+    rope_scaling: Optional[dict] = None,
+) -> Any:
+    """Compute RoPE inverse frequencies (supports vanilla, linear, dynamic/YaRN/Llama3 fallback)."""
+    import torch
+
+    inv_freq = 1.0 / (
+        float(base_theta) ** (torch.arange(0, int(dim), 2, dtype=torch.float32, device=device) / float(dim))
+    )
+    if isinstance(rope_scaling, dict):
+        rtype = str(rope_scaling.get("type") or rope_scaling.get("rope_type") or "").lower()
+        factor = float(rope_scaling.get("factor", 1.0) or 1.0)
+        if rtype == "linear" and factor > 0.0:
+            inv_freq = inv_freq / factor
+        elif rtype == "yarn" and factor > 1.0:
+            orig_max = float(rope_scaling.get("original_max_position_embeddings", 2048) or 2048)
+            beta_fast = float(rope_scaling.get("beta_fast", 32.0) or 32.0)
+            beta_slow = float(rope_scaling.get("beta_slow", 1.0) or 1.0)
+            corr_dim = lambda b: (dim * math.log(orig_max / (b * 2.0 * math.pi))) / (2.0 * math.log(base_theta))
+            low = max(math.floor(corr_dim(beta_fast)), 0)
+            high = min(math.ceil(corr_dim(beta_slow)), dim - 1)
+            idx = torch.arange(0, dim // 2, dtype=torch.float32, device=device)
+            ramp = torch.clamp((idx - low) / max(high - low, 1e-3), 0.0, 1.0)
+            inv_freq = inv_freq * (1.0 - ramp + ramp / factor)
+        elif rtype == "llama3" and factor > 1.0:
+            low_f = float(rope_scaling.get("low_freq_factor", 1.0) or 1.0)
+            high_f = float(rope_scaling.get("high_freq_factor", 4.0) or 4.0)
+            old_ctx = float(rope_scaling.get("original_max_position_embeddings", 8192) or 8192)
+            low_wavelen = old_ctx / low_f
+            high_wavelen = old_ctx / high_f
+            wavelen = (2.0 * math.pi) / inv_freq
+            inv_new = torch.where(wavelen > low_wavelen, inv_freq / factor, inv_freq)
+            smooth = (old_ctx / wavelen - low_f) / max(high_f - low_f, 1e-6)
+            smoothed = (1.0 - smooth) * (inv_freq / factor) + smooth * inv_freq
+            is_med = (~(wavelen < high_wavelen)) & (~(wavelen > low_wavelen))
+            inv_freq = torch.where(is_med, smoothed, inv_new)
+    return inv_freq
+
+
+def _materialize_meta_buffers_accurately(model: Any, hf_cfg: Any, text_cfg: Any, primary_device: Any) -> dict:
+    """Reconstruct ALL non-persistent meta buffers accurately — NEVER zero-fill RoPE or causal masks!
+
+    Fixes the perplexity floor bug where `with torch.device('meta')` left `freqs_cos`, `freqs_sin`,
+    `cos_cached`, `sin_cached`, `original_inv_freq`, or causal masks on `meta`, and a blind
+    `torch.zeros(...)` fallback wiped out rotary embeddings (collapsing attention to uniform average).
+    """
+    import inspect
+    import torch
+
+    default_hidden = int(getattr(text_cfg, "hidden_size", 2048) or 2048)
+    default_heads = max(1, int(getattr(text_cfg, "num_attention_heads", 16) or 16))
+    default_head_dim = int(getattr(text_cfg, "head_dim", None) or (default_hidden // default_heads))
+    default_theta = _extract_rope_theta(text_cfg, default_theta=10000.0)
+    default_rope_scaling = getattr(text_cfg, "rope_scaling", None)
+    default_partial = float(getattr(text_cfg, "partial_rotary_factor", 1.0) or 1.0)
+
+    reconstructed: List[str] = []
+    zero_fallback: List[str] = []
+
+    # Pass 1: Official HuggingFace `rope_init_fn` & leaf parameter-free buffer module re-instantiation
+    for mod_name, mod in model.named_modules():
+        meta_bufs = {bname: buf for bname, buf in mod._buffers.items() if isinstance(buf, torch.Tensor) and buf.is_meta}
+        if not meta_bufs:
+            continue
+
+        # 1a. Standard HF RotaryEmbedding with `rope_init_fn` (supports YaRN, Llama3, dynamic, linear, default)
+        if "inv_freq" in meta_bufs and hasattr(mod, "rope_init_fn") and callable(mod.rope_init_fn):
+            mod_cfg = getattr(mod, "config", None) or text_cfg
+            inv_freq_res = None
+            attn_scale = None
+            for call_args in (
+                (mod_cfg, primary_device),
+                (mod_cfg,),
+            ):
+                try:
+                    out = mod.rope_init_fn(*call_args)
+                    if isinstance(out, tuple) and len(out) >= 1 and isinstance(out[0], torch.Tensor):
+                        inv_freq_res = out[0].to(device=primary_device)
+                        if len(out) >= 2 and out[1] is not None:
+                            attn_scale = out[1]
+                        break
+                    if isinstance(out, torch.Tensor):
+                        inv_freq_res = out.to(device=primary_device)
+                        break
+                except Exception:
+                    continue
+            if inv_freq_res is not None:
+                mod.register_buffer("inv_freq", inv_freq_res, persistent=False)
+                reconstructed.append(f"{mod_name}.inv_freq" if mod_name else "inv_freq")
+                if "original_inv_freq" in meta_bufs or (
+                    isinstance(getattr(mod, "original_inv_freq", None), torch.Tensor)
+                    and getattr(mod, "original_inv_freq").is_meta
+                ):
+                    mod.original_inv_freq = inv_freq_res.clone()
+                    if "original_inv_freq" in mod._buffers:
+                        mod._buffers["original_inv_freq"] = inv_freq_res.clone()
+                    reconstructed.append(f"{mod_name}.original_inv_freq" if mod_name else "original_inv_freq")
+                if attn_scale is not None:
+                    try:
+                        mod.attention_scaling = float(attn_scale)
+                    except Exception:
+                        pass
+                # Refresh meta_bufs for this module
+                meta_bufs = {bname: buf for bname, buf in mod._buffers.items() if isinstance(buf, torch.Tensor) and buf.is_meta}
+                if not meta_bufs:
+                    continue
+
+        # 1b. Parameter-free leaf submodule (e.g. standalone RotaryEmbedding or mask helper):
+        #     Re-instantiate cleanly on CPU and copy exact non-persistent buffers!
+        has_any_params = any(True for _ in mod.parameters())
+        if not has_any_params:
+            fresh = None
+            mod_cfg = getattr(mod, "config", None) or text_cfg
+            try:
+                sig = inspect.signature(type(mod).__init__)
+                params = [p for p in list(sig.parameters.values())[1:] if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
+                if len(params) == 0:
+                    fresh = type(mod)()
+                elif params[0].name in ("config", "cfg"):
+                    fresh = type(mod)(mod_cfg)
+            except Exception:
+                fresh = None
+            if fresh is not None:
+                for bname, buf in list(meta_bufs.items()):
+                    fbuf = fresh._buffers.get(bname)
+                    if isinstance(fbuf, torch.Tensor) and (not fbuf.is_meta) and tuple(fbuf.shape) == tuple(buf.shape):
+                        mod._buffers[bname] = fbuf.to(device=primary_device, dtype=buf.dtype)
+                        reconstructed.append(f"{mod_name}.{bname}" if mod_name else bname)
+                if hasattr(fresh, "attention_scaling"):
+                    try:
+                        mod.attention_scaling = fresh.attention_scaling
+                    except Exception:
+                        pass
+                meta_bufs = {bname: buf for bname, buf in mod._buffers.items() if isinstance(buf, torch.Tensor) and buf.is_meta}
+                if not meta_bufs:
+                    continue
+
+        # 1c. Module-level `precompute_freqs_cis` (e.g. MiniMindModel `freqs_cos` & `freqs_sin`)
+        cos_key = next((k for k in ("freqs_cos", "cos_cached", "cos") if k in meta_bufs), None)
+        sin_key = next((k for k in ("freqs_sin", "sin_cached", "sin") if k in meta_bufs), None)
+        if cos_key is not None and sin_key is not None:
+            cos_meta = meta_bufs[cos_key]
+            sin_meta = meta_bufs[sin_key]
+            mod_cfg = getattr(mod, "config", None) or text_cfg
+            seq_len = int(cos_meta.shape[-2]) if cos_meta.ndim >= 2 else int(cos_meta.shape[0])
+            rot_dim = int(cos_meta.shape[-1])
+            theta = float(getattr(mod, "base", None) or _extract_rope_theta(mod_cfg, default_theta))
+            r_scale = getattr(mod_cfg, "rope_scaling", None) or default_rope_scaling
+
+            # First try calling the module's own upstream `precompute_freqs_cis` if defined!
+            py_mod = sys.modules.get(type(mod).__module__)
+            precomp_fn = getattr(py_mod, "precompute_freqs_cis", None) if py_mod is not None else None
+            got_pair = None
+            if callable(precomp_fn):
+                try:
+                    sig = inspect.signature(precomp_fn)
+                    kw: Dict[str, Any] = {}
+                    for pname in sig.parameters:
+                        if pname == "dim":
+                            kw["dim"] = rot_dim
+                        elif pname in ("end", "max_position_embeddings", "seq_len"):
+                            kw[pname] = seq_len
+                        elif pname in ("rope_base", "theta", "base"):
+                            kw[pname] = theta
+                        elif pname == "rope_scaling":
+                            kw["rope_scaling"] = r_scale
+                    out_pair = precomp_fn(**kw)
+                    if isinstance(out_pair, tuple) and len(out_pair) == 2:
+                        c_t, s_t = out_pair
+                        if isinstance(c_t, torch.Tensor) and isinstance(s_t, torch.Tensor):
+                            got_pair = (c_t, s_t)
+                except Exception:
+                    got_pair = None
+
+            if got_pair is None:
+                # Exact general RoPE cos/sin fallback matching `cos_meta.shape`
+                inv_f = _compute_standard_rope_inv_freq(rot_dim, theta, device=primary_device, rope_scaling=r_scale)
+                t = torch.arange(seq_len, dtype=torch.float32, device=primary_device)
+                freqs = torch.outer(t, inv_f)
+                emb = torch.cat((freqs, freqs), dim=-1)
+                c_t = torch.cos(emb)
+                s_t = torch.sin(emb)
+                if c_t.shape != cos_meta.shape:
+                    # Handle (1, 1, seq, dim) or (seq, dim//2) layouts
+                    if cos_meta.ndim >= 2 and c_t.shape[-1] == cos_meta.shape[-1] and c_t.shape[-2] == cos_meta.shape[-2]:
+                        while c_t.ndim < cos_meta.ndim:
+                            c_t = c_t.unsqueeze(0)
+                            s_t = s_t.unsqueeze(0)
+                    elif freqs.shape == cos_meta.shape:
+                        c_t = torch.cos(freqs)
+                        s_t = torch.sin(freqs)
+                got_pair = (c_t, s_t)
+
+            c_t, s_t = got_pair
+            if tuple(c_t.shape) == tuple(cos_meta.shape) and tuple(s_t.shape) == tuple(sin_meta.shape):
+                mod._buffers[cos_key] = c_t.to(device=primary_device, dtype=cos_meta.dtype)
+                mod._buffers[sin_key] = s_t.to(device=primary_device, dtype=sin_meta.dtype)
+                reconstructed.append(f"{mod_name}.{cos_key}" if mod_name else cos_key)
+                reconstructed.append(f"{mod_name}.{sin_key}" if mod_name else sin_key)
+
+        # 1d. Fallback for remaining `inv_freq` / `original_inv_freq`
+        meta_bufs = {bname: buf for bname, buf in mod._buffers.items() if isinstance(buf, torch.Tensor) and buf.is_meta}
+        if "inv_freq" in meta_bufs:
+            inv_f = meta_bufs["inv_freq"]
+            mod_cfg = getattr(mod, "config", None) or text_cfg
+            m_hidden = int(getattr(mod_cfg, "hidden_size", default_hidden) or default_hidden)
+            m_heads = max(1, int(getattr(mod_cfg, "num_attention_heads", default_heads) or default_heads))
+            partial = float(getattr(mod_cfg, "partial_rotary_factor", default_partial) or default_partial)
+            dim = (
+                (int(inv_f.shape[0]) * 2 if inv_f.ndim == 1 and inv_f.shape[0] > 0 else None)
+                or getattr(mod, "dim", None)
+                or getattr(mod_cfg, "head_dim", None)
+                or int((m_hidden // m_heads) * partial)
+                or default_head_dim
+            )
+            base_theta = float(getattr(mod, "base", None) or _extract_rope_theta(mod_cfg, default_theta))
+            r_scale = getattr(mod_cfg, "rope_scaling", None) or default_rope_scaling
+            inv_freq = _compute_standard_rope_inv_freq(int(dim), base_theta, primary_device, rope_scaling=r_scale)
+            mod.register_buffer("inv_freq", inv_freq.to(dtype=inv_f.dtype if inv_f.is_floating_point() else torch.float32), persistent=False)
+            reconstructed.append(f"{mod_name}.inv_freq" if mod_name else "inv_freq")
+            if "original_inv_freq" in meta_bufs:
+                mod._buffers["original_inv_freq"] = inv_freq.clone()
+                reconstructed.append(f"{mod_name}.original_inv_freq" if mod_name else "original_inv_freq")
+
+    # Pass 2: Any remaining meta buffers (handle causal masks accurately; warn loudly on any zero fallback!)
+    for name, buf in list(model.named_buffers()):
+        if not buf.is_meta:
+            continue
+        parts = name.split(".")
+        parent = model
+        for p in parts[:-1]:
+            parent = getattr(parent, p)
+        attr = parts[-1]
+        low = attr.lower()
+        if any(tok in low for tok in ("mask", "causal", "tril", "bias")) and buf.ndim >= 2 and buf.shape[-1] == buf.shape[-2]:
+            n_sz = int(buf.shape[-1])
+            if buf.dtype == torch.bool:
+                mat = torch.tril(torch.ones((n_sz, n_sz), dtype=torch.bool, device=primary_device))
+            elif buf.is_floating_point():
+                mat = torch.full((n_sz, n_sz), float("-inf"), dtype=buf.dtype, device=primary_device)
+                mat = torch.triu(mat, diagonal=1)
+            else:
+                mat = torch.tril(torch.ones((n_sz, n_sz), dtype=buf.dtype, device=primary_device))
+            while mat.ndim < buf.ndim:
+                mat = mat.unsqueeze(0)
+            parent._buffers[attr] = mat.expand(buf.shape).contiguous()
+            reconstructed.append(name)
+        else:
+            parent._buffers[attr] = torch.zeros(buf.shape, dtype=buf.dtype, device=primary_device)
+            zero_fallback.append(name)
+
+    if zero_fallback:
+        print(
+            f"[LIVE LOADER WARN] Zero-filled {len(zero_fallback)} unrecognized meta buffer(s): "
+            f"{zero_fallback[:8]} — run --diagnose-vs <orig_model_dir> to verify!"
+        )
+    return {"reconstructed": reconstructed, "zero_fallback": zero_fallback}
 
 
 class StudioLiveModel:
@@ -1198,7 +1500,12 @@ class StudioLiveModel:
                 "with config.json (plus optional tokenizer files for non-BLM checkpoints) to run live chat."
             )
 
-        hf_cfg = AutoConfig.from_pretrained(str(self.model_files_dir), local_files_only=True)
+        self.trust_remote_code = _config_has_auto_map(self.model_files_dir)
+        hf_cfg = AutoConfig.from_pretrained(
+            str(self.model_files_dir),
+            local_files_only=True,
+            trust_remote_code=self.trust_remote_code,
+        )
         self.hf_cfg = hf_cfg
         self.text_cfg = resolve_text_config(hf_cfg)
 
@@ -1216,8 +1523,24 @@ class StudioLiveModel:
 
         StudioPackedLinear, GrowableDenseLinear = build_studio_packed_linear_class()
 
+        # Choose a consistent active dtype matching checkpoint precision on CUDA (or FP32 on CPU)
+        # so F16/F32 checkpoints are not silently rounded down to BF16.
+        cfg_dtype_str = str(getattr(resolve_text_config(hf_cfg), "torch_dtype", "") or getattr(hf_cfg, "torch_dtype", "") or "").lower()
+        if self.primary_device.type != "cuda":
+            active_dtype = torch.float32
+        elif "float16" in cfg_dtype_str or cfg_dtype_str == "fp16":
+            active_dtype = torch.float16
+        elif "float32" in cfg_dtype_str or cfg_dtype_str == "fp32":
+            active_dtype = torch.float32
+        else:
+            active_dtype = torch.bfloat16
+
         with torch.device("meta"):
-            model = _instantiate_model_from_config(hf_cfg, torch_dtype=torch.bfloat16)
+            model = _instantiate_model_from_config(
+                hf_cfg,
+                torch_dtype=active_dtype,
+                trust_remote_code=self.trust_remote_code,
+            )
 
         # Determine hybrid GPU budget (keep ~65% of free VRAM for packed weights + KV cache + growth headroom)
         gpu_budget_bytes = 0
@@ -1260,12 +1583,14 @@ class StudioLiveModel:
             return None
 
         consumed_biases = set()
+        skipped_archive_tensors: List[str] = []
         for name, tinfo in tensors.items():
             enc = tinfo["encoding"]
             if enc.startswith("lqp1_") and name.endswith(".weight"):
                 raw_mod = name[:-len(".weight")]
                 mod_name = _resolve_mod_path(raw_mod)
                 if mod_name is None:
+                    skipped_archive_tensors.append(name)
                     continue
                 pt = self.reader.read_packed_tensor(name)
                 est_bytes = len(pt["packed_bytes"]) + len(pt["scales_bytes"])
@@ -1289,11 +1614,13 @@ class StudioLiveModel:
         # Load remaining non-packed tensors (embeddings, norms, lm_head, biases, or full .lqs lossless tensors)
         for name, tinfo in tensors.items():
             if name in consumed_biases or tinfo["encoding"].startswith("lqp1_"):
+                if tinfo["encoding"].startswith("lqp1_") and not name.endswith(".weight"):
+                    skipped_archive_tensors.append(name)
                 continue
             raw_bytes, dt, shape = self.reader.read_raw_tensor_bytes(name)
             tensor = _raw_bytes_to_torch_tensor(raw_bytes, dt, shape)
             if dt in ("BF16", "F16", "F32"):
-                tensor = tensor.to(dtype=torch.bfloat16 if self.primary_device.type == "cuda" else torch.float32)
+                tensor = tensor.to(dtype=active_dtype)
             tensor = tensor.to(self.primary_device)
 
             resolved = None
@@ -1316,6 +1643,7 @@ class StudioLiveModel:
                 except AttributeError:
                     continue
             if resolved is None:
+                skipped_archive_tensors.append(name)
                 continue
             parent, attr = resolved
             if hasattr(parent, "_parameters") and attr in parent._parameters:
@@ -1350,45 +1678,37 @@ class StudioLiveModel:
             for lname, lin_mod in linear_targets:
                 _set_submodule(model, lname, GrowableDenseLinear(lin_mod))
 
-        # Recompute rotary embedding inv_freq accurately using text sub-config (never zero-fill RoPE buffers!)
-        default_hidden = int(getattr(text_cfg, "hidden_size", 2048) or 2048)
-        default_heads = max(1, int(getattr(text_cfg, "num_attention_heads", 16) or 16))
-        default_head_dim = int(getattr(text_cfg, "head_dim", None) or (default_hidden // default_heads))
-        default_theta = float(getattr(text_cfg, "rope_theta", 10000.0) or 10000.0)
-        for mod in model.modules():
-            inv_f = getattr(mod, "inv_freq", None)
-            if isinstance(inv_f, torch.Tensor) and inv_f.is_meta:
-                mod_cfg = getattr(mod, "config", None)
-                m_hidden = int(getattr(mod_cfg, "hidden_size", default_hidden) or default_hidden)
-                m_heads = max(1, int(getattr(mod_cfg, "num_attention_heads", default_heads) or default_heads))
-                dim = (
-                    getattr(mod, "dim", None)
-                    or getattr(mod_cfg, "head_dim", None)
-                    or (int(inv_f.shape[0]) * 2 if inv_f.ndim == 1 and inv_f.shape[0] > 0 else None)
-                    or (m_hidden // m_heads)
-                    or default_head_dim
-                )
-                base_theta = float(
-                    getattr(mod, "base", None)
-                    or getattr(mod_cfg, "rope_theta", None)
-                    or default_theta
-                )
-                inv_freq = 1.0 / (
-                    base_theta ** (torch.arange(0, int(dim), 2, dtype=torch.float32, device=self.primary_device) / float(dim))
-                )
-                mod.register_buffer("inv_freq", inv_freq, persistent=False)
+        # Reconstruct ALL non-persistent meta buffers accurately (RoPE inv_freq, freqs_cos/freqs_sin,
+        # cos_cached/sin_cached, original_inv_freq, causal masks) — NEVER zero-fill RoPE buffers!
+        buf_report = _materialize_meta_buffers_accurately(model, hf_cfg, text_cfg, self.primary_device)
 
-        # Ensure any remaining non-RoPE meta buffers are materialized on primary_device
-        for name, buf in list(model.named_buffers()):
-            if buf.is_meta:
-                parts = name.split(".")
-                parent = _get_submodule(model, ".".join(parts[:-1])) if len(parts) > 1 else model
-                parent._buffers[parts[-1]] = torch.zeros(buf.shape, dtype=buf.dtype, device=self.primary_device)
+        # Post-load integrity check: flag any remaining meta parameters or unmatched archive tensors
+        remaining_meta_params = [pname for pname, p in model.named_parameters() if p.is_meta]
+        if remaining_meta_params:
+            raise RuntimeError(
+                f"[LIVE LOADER ERROR] {len(remaining_meta_params)} parameter(s) remained on meta device "
+                f"after loading {self.weights_path.name}: {remaining_meta_params[:10]}"
+            )
+        if skipped_archive_tensors:
+            print(
+                f"[LIVE LOADER WARN] {len(skipped_archive_tensors)} archive tensor(s) had no matching module: "
+                f"{skipped_archive_tensors[:8]}"
+            )
+
+        self.load_diagnostics = {
+            "packed_count": packed_count,
+            "raw_count": raw_count,
+            "active_dtype": str(active_dtype),
+            "reconstructed_buffers": buf_report["reconstructed"],
+            "zero_fallback_buffers": buf_report["zero_fallback"],
+            "skipped_archive_tensors": skipped_archive_tensors,
+        }
 
         model.eval()
         print(
             f"[LIVE LOADER] Loaded {packed_count} packed Base-{self.cfg.get('base')} layers + "
-            f"{raw_count} raw/lossless tensors | primary={self.primary_device} | "
+            f"{raw_count} raw/lossless tensors | dtype={active_dtype} | primary={self.primary_device} | "
+            f"reconstructed_bufs={len(buf_report['reconstructed'])} | "
             f"GPU packed={gpu_used / 1e6:.1f} MB | base_params={self.base_param_count:,}"
         )
         return model
@@ -2067,3 +2387,103 @@ class StudioLiveModel:
             "frozen_shards": growth_sum["frozen_shard_count"],
         }
         return reply, stats
+
+
+def diagnose_loaded_model_vs_reference(
+    pkg_root: str | Path,
+    orig_model_dir: str | Path,
+    device_target: str = "ram",
+    prompt: str = "The capital of France is Paris, and the capital of Japan is Tokyo.",
+) -> dict:
+    """Compare a loaded StudioLiveModel directly against the original HuggingFace checkpoint.
+
+    Audits:
+      1. Every non-persistent / persistent buffer (RoPE freqs_cos, freqs_sin, inv_freq, masks)
+      2. Every non-packed parameter (embeddings, norms, lm_head, biases)
+      3. Final logits, top-1 agreement, and teacher-forced cross-entropy / PPL on the test prompt.
+    """
+    import torch
+    import torch.nn.functional as F
+    from transformers import AutoModelForCausalLM
+
+    orig_path = Path(orig_model_dir).resolve()
+    use_remote = _config_has_auto_map(orig_path)
+
+    live = StudioLiveModel(pkg_root, device_target=device_target)
+    dev = live.primary_device
+
+    orig_dtype = torch.float32 if dev.type != "cuda" else torch.bfloat16
+    orig_model = AutoModelForCausalLM.from_pretrained(
+        str(orig_path),
+        torch_dtype=orig_dtype,
+        local_files_only=True,
+        trust_remote_code=use_remote,
+    ).to(dev)
+    orig_model.eval()
+
+    # 1. Buffer audit (catches RoPE freqs_cos / freqs_sin / inv_freq / mask drift immediately!)
+    live_bufs = dict(live.model.named_buffers())
+    orig_bufs = dict(orig_model.named_buffers())
+    buffer_mismatches: List[dict] = []
+    buffers_checked = 0
+    for bname, obuf in orig_bufs.items():
+        lbuf = live_bufs.get(bname)
+        if lbuf is None:
+            buffer_mismatches.append({"name": bname, "issue": "MISSING_IN_LIVE"})
+            continue
+        if tuple(lbuf.shape) != tuple(obuf.shape):
+            buffer_mismatches.append({"name": bname, "issue": f"SHAPE {tuple(lbuf.shape)} vs {tuple(obuf.shape)}"})
+            continue
+        diff = float((lbuf.detach().float().cpu() - obuf.detach().float().cpu()).abs().max().item()) if obuf.numel() else 0.0
+        buffers_checked += 1
+        if diff > 1e-3:
+            buffer_mismatches.append({"name": bname, "max_abs_diff": diff})
+
+    # 2. Raw parameter audit (embed_tokens, norms, lm_head, biases)
+    live_params = dict(live.model.named_parameters())
+    param_mismatches: List[dict] = []
+    params_checked = 0
+    for pname, oparam in orig_model.named_parameters():
+        lparam = live_params.get(pname)
+        if lparam is None:
+            continue
+        diff = float((lparam.detach().float().cpu() - oparam.detach().float().cpu()).abs().max().item()) if oparam.numel() else 0.0
+        params_checked += 1
+        if diff > 1e-2:
+            param_mismatches.append({"name": pname, "max_abs_diff": diff})
+
+    # 3. Logit + Perplexity comparison on identical token IDs
+    enc = live.tokenizer(prompt, return_tensors="pt")
+    input_ids = enc.input_ids.to(dev)
+    orig_text_lm, _ = resolve_text_lm(orig_model)
+    with torch.inference_mode():
+        out_orig = orig_text_lm(input_ids=input_ids, use_cache=False).logits.float()
+        out_live = live.text_lm(input_ids=input_ids, use_cache=False).logits.float()
+
+    logit_max_diff = float((out_orig - out_live).abs().max().item())
+    logit_mean_diff = float((out_orig - out_live).abs().mean().item())
+    top1_agree = float((out_orig.argmax(dim=-1) == out_live.argmax(dim=-1)).float().mean().item())
+
+    if input_ids.shape[1] >= 2:
+        targets = input_ids[:, 1:].reshape(-1)
+        loss_orig = float(F.cross_entropy(out_orig[:, :-1, :].reshape(-1, out_orig.shape[-1]), targets).item())
+        loss_live = float(F.cross_entropy(out_live[:, :-1, :].reshape(-1, out_live.shape[-1]), targets).item())
+        ppl_orig = math.exp(min(loss_orig, 20.0))
+        ppl_live = math.exp(min(loss_live, 20.0))
+    else:
+        loss_orig = loss_live = ppl_orig = ppl_live = 0.0
+
+    return {
+        "buffers_checked": buffers_checked,
+        "buffer_mismatches": buffer_mismatches,
+        "params_checked": params_checked,
+        "param_mismatches": param_mismatches,
+        "load_diagnostics": getattr(live, "load_diagnostics", {}),
+        "prompt_tokens": int(input_ids.shape[1]),
+        "logit_max_abs_diff": round(logit_max_diff, 5),
+        "logit_mean_abs_diff": round(logit_mean_diff, 5),
+        "top1_token_agreement": round(top1_agree, 4),
+        "orig_ppl": round(ppl_orig, 3),
+        "live_ppl": round(ppl_live, 3),
+    }
+

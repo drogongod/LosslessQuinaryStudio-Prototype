@@ -137,6 +137,73 @@ def inspect_model_package(pkg_dir: str | Path) -> Dict[str, Any]:
     }
 
 
+def compute_honest_preview(
+    scan_info: Optional[dict],
+    base: int,
+    precision_idx: int,
+    device_target: str,
+    context_len: int,
+) -> Dict[str, str]:
+    """Compute honest, model-specific size, KV-cache, and speed preview strings (no hardcoded benchmarks)."""
+    stop = SLIDER_STOPS[precision_idx]
+    dev = device_target.upper()
+    ctx = int(context_len)
+
+    if not scan_info:
+        return {
+            "line1": f"Projected Weights: scan a .safetensors source first | Target: {dev} | KV cache: not measured (no model scanned)",
+            "line2": f"Format/Speed: {stop['speed_hint']} | Emits: weights + Run_Model.bat + native DLL/SO + C/CUDA source + License",
+            "warn": str(stop["warning"]) if stop["warning"] else "Bit-exact read-back verification (raw_bits_mismatch == 0) enforced before save.",
+        }
+
+    orig_bytes = int(scan_info["total_bytes"])
+    lin_bytes = int(scan_info.get("linear_bytes", 0))
+    lin_params = int(scan_info.get("linear_params", 0))
+    non_lin_bytes = max(0, orig_bytes - lin_bytes)
+
+    if stop["is_lossless"]:
+        samp_key = "sampled_lossless_ratio_b3" if base == 3 else "sampled_lossless_ratio_b5"
+        samp_ratio = scan_info.get(samp_key)
+        if samp_ratio is not None:
+            est_bytes = orig_bytes * float(samp_ratio)
+            size_str = (
+                f"{est_bytes/1e6:.1f} MB ({float(samp_ratio):.3f}x of {orig_bytes/1e6:.1f} MB, sampled from weights)"
+                if orig_bytes < 1e9
+                else f"{est_bytes/1e9:.2f} GB ({float(samp_ratio):.3f}x of {orig_bytes/1e9:.2f} GB, sampled from weights)"
+            )
+        else:
+            size_str = "varies by model (lossless ratio not sampled)"
+    else:
+        digits = int(stop["digits_b3"] if base == 3 else stop["digits_b5"])
+        bits_per_digit = 2 if base == 3 else 4
+        # Exact packed bytes on linear layers: (D * bits_per_digit / 8 + 4 / 128) bytes per linear weight
+        bytes_per_w = (digits * bits_per_digit) / 8.0 + (4.0 / 128.0)
+        est_bytes = (lin_params * bytes_per_w) + non_lin_bytes
+        ratio = est_bytes / max(1, orig_bytes)
+        size_str = (
+            f"{est_bytes/1e6:.1f} MB ({ratio:.3f}x of {orig_bytes/1e6:.1f} MB)"
+            if orig_bytes < 1e9
+            else f"{est_bytes/1e9:.2f} GB ({ratio:.3f}x of {orig_bytes/1e9:.2f} GB)"
+        )
+
+    kv_bpt = scan_info.get("kv_bytes_per_token")
+    if kv_bpt is not None and int(kv_bpt) > 0:
+        kv_bytes = int(kv_bpt) * ctx
+        kv_str = (
+            f"+{kv_bytes/1e6:.1f} MB BF16 KV @ {ctx} ctx"
+            if kv_bytes < 1e9
+            else f"+{kv_bytes/1e9:.2f} GB BF16 KV @ {ctx} ctx"
+        )
+    else:
+        kv_str = f"KV @ {ctx} ctx: not measured (no config.json)"
+
+    return {
+        "line1": f"Projected Weights: {size_str} | Target: {dev} ({kv_str})",
+        "line2": f"Format/Speed: {stop['speed_hint']} | Emits: weights + Run_Model.bat + native DLL/SO + C/CUDA source + License",
+        "warn": str(stop["warning"]) if stop["warning"] else "Bit-exact read-back verification (raw_bits_mismatch == 0) enforced before save.",
+    }
+
+
 class StudioPrototypeApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -211,7 +278,7 @@ class StudioPrototypeApp:
         ttk.Entry(paths, textvariable=self.output_var).grid(row=1, column=1, sticky=tk.EW, padx=6, pady=3)
         ttk.Button(paths, text="Browse...", width=17, command=self._pick_output_dir).grid(row=1, column=2, sticky=tk.E)
 
-        self.scan_summary_var = tk.StringVar(value="Not scanned yet (using 6.8 GB 3B example baseline until you pick a source).")
+        self.scan_summary_var = tk.StringVar(value="Not scanned yet — pick a read-only .safetensors source folder or file to compute model-specific estimates.")
         ttk.Label(paths, textvariable=self.scan_summary_var, font=("Consolas", 9), foreground="#374151").grid(
             row=2, column=0, columnspan=2, sticky=tk.W, pady=(4, 0)
         )
@@ -401,25 +468,15 @@ class StudioPrototypeApp:
         dev = self.device_var.get().upper()
         ctx = int(self.context_var.get())
 
-        orig_bytes = self.scan_info["total_bytes"] if self.scan_info else int(6.794e9)
-        lin_share = self.scan_info["linear_share"] if self.scan_info else 0.82
-        ratio_lin = float(stop["ratio_b3"] if base == 3 else stop["ratio_b5"])
-        est_bytes = orig_bytes * (ratio_lin if stop["is_lossless"] else (lin_share * ratio_lin + (1.0 - lin_share)))
-        kv_gb = (ctx / 4096.0) * 0.45
-
         if stop["is_lossless"]:
             self.banner_lbl.configure(text=f"EXACT LOSSLESS | Base-{base} G=16 | {stop['label']}", bg="#DCFCE7", fg="#166534")
         else:
             self.banner_lbl.configure(text=f"FAST PACKED RUNTIME | Base-{base} G=128 | {stop['label']}", bg="#DBEAFE", fg="#1E40AF")
 
-        self.est_line1.set(
-            f"Projected Weights: {est_bytes/1e9:.2f} GB ({est_bytes/max(1,orig_bytes):.3f}x of {orig_bytes/1e9:.2f} GB) "
-            f"| Target: {dev} (+~{kv_gb:.2f} GB KV @ {ctx} ctx)"
-        )
-        self.est_line2.set(
-            f"Speed/Behavior: {stop['speed_hint']} | Emits: weights + Run_Model.bat + native DLL/SO + C/CUDA source + PolyForm NC License"
-        )
-        self.est_warn.set(str(stop["warning"]) if stop["warning"] else "Bit-exact read-back verification (raw_bits_mismatch == 0) enforced before save.")
+        prev = compute_honest_preview(self.scan_info, base, idx, dev, ctx)
+        self.est_line1.set(prev["line1"])
+        self.est_line2.set(prev["line2"])
+        self.est_warn.set(prev["warn"])
 
     def _start_scan(self) -> None:
         if self._busy:

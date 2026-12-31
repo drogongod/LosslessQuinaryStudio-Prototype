@@ -21,19 +21,22 @@ Design goals:
 from __future__ import annotations
 
 import array
+import ctypes
 import gc
 import hashlib
 import json
 import math
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
     import numpy as np
@@ -55,6 +58,8 @@ DEFAULT_RAM_BUDGET_MB = 1024
 MAX_EXACT_BITS = 56                   # Safe headroom inside signed int64 for Base-3 & Base-5
 
 # 5-stop Slider Specification: Fast/Compact (idx=0) <---> Lossless Exact (idx=4)
+# Note: Packed ratios below are exact BF16 reference ratios (linear_bytes); the GUI computes
+# exact model-specific sizes from linear_params & sampled lossless ratios when scanned.
 SLIDER_STOPS: List[Dict[str, object]] = [
     {
         "idx": 0,
@@ -65,37 +70,37 @@ SLIDER_STOPS: List[Dict[str, object]] = [
         "digits_b3": 1,
         "digits_b5": 1,
         "group_size": 128,
-        "ratio_b3": 0.145,   # 2 bits/trit + G=128 fp32 scale (~0.28 B/w vs 2 B/w BF16)
-        "ratio_b5": 0.266,   # 4 bits/digit + G=128 fp32 scale (~0.53 B/w)
-        "speed_hint": "Fastest (~3.2x kernel, smallest RAM/VRAM)",
-        "warning": "POST-HOC WARNING: D=1 needs native training or QAT for coherent LLM text.",
+        "ratio_b3": 0.141,   # 2 bits/trit + G=128 fp32 scale (~0.281 B/w vs 2 B/w BF16)
+        "ratio_b5": 0.266,   # 4 bits/digit + G=128 fp32 scale (~0.531 B/w vs 2 B/w BF16)
+        "speed_hint": "Base-3: 3 levels (2.25 bpw) | Base-5: 5 levels (4.25 bpw) — speed not measured on this PC",
+        "warning": "POST-HOC WARNING: Naive RTN D=1 needs native training or QAT for coherent LLM text.",
     },
     {
         "idx": 1,
         "id": "compact_d2",
-        "label": "Fast Compact D=2 (Balanced Speed & Size — LOSSY)",
+        "label": "Fast Compact D=2 (Balanced Size — LOSSY)",
         "short": "D=2 Fast",
         "is_lossless": False,
         "digits_b3": 2,
         "digits_b5": 2,
         "group_size": 128,
-        "ratio_b3": 0.270,
-        "ratio_b5": 0.516,   # 1.03 B/w on linears (~4.1-4.2 GB on 3B, 92.7 tok/s RTX 4090 Graph)
-        "speed_hint": "Very Fast (~1.3-1.4x BF16 Graph, -25% to -40% energy)",
-        "warning": "Coherent post-hoc in Base-5 (25 levels); Base-3 D=2 (9 levels) benefits from QAT.",
+        "ratio_b3": 0.266,   # 4.25 bpw (~0.531 B/w vs 2 B/w BF16)
+        "ratio_b5": 0.516,   # 8.25 bpw (~1.031 B/w vs 2 B/w BF16)
+        "speed_hint": "Base-3: 9 levels (4.25 bpw) | Base-5: 25 levels (8.25 bpw) — speed not measured on this PC",
+        "warning": "Coherent post-hoc in Base-5 (25 levels); Base-3 D=2 (9 levels) may need D=3 or QAT.",
     },
     {
         "idx": 2,
         "id": "balanced_d3",
-        "label": "High-Fidelity D=3 (Near-BF16 Runtime — LOSSY)",
+        "label": "High-Fidelity D=3 (Near-Original Runtime — LOSSY)",
         "short": "D=3 Quality",
         "is_lossless": False,
         "digits_b3": 3,
         "digits_b5": 3,
         "group_size": 128,
-        "ratio_b3": 0.395,
-        "ratio_b5": 0.766,   # 1.53 B/w on linears (125 levels; 78.4 tok/s RTX 4090 Graph)
-        "speed_hint": "Fast (~1.12x BF16 Graph, -12.6% energy, 125 Base-5 levels)",
+        "ratio_b3": 0.391,   # 6.25 bpw (~0.781 B/w vs 2 B/w BF16)
+        "ratio_b5": 0.766,   # 12.25 bpw (~1.531 B/w vs 2 B/w BF16)
+        "speed_hint": "Base-3: 27 levels (6.25 bpw) | Base-5: 125 levels (12.25 bpw) — speed not measured on this PC",
         "warning": "High post-hoc fidelity (Base-5: 125 levels, Base-3: 27 levels).",
     },
     {
@@ -107,9 +112,9 @@ SLIDER_STOPS: List[Dict[str, object]] = [
         "digits_b3": 4,
         "digits_b5": 4,
         "group_size": 128,
-        "ratio_b3": 0.520,
-        "ratio_b5": 1.016,   # 625 Base-5 levels
-        "speed_hint": "High precision (Base-5: 625 levels, Base-3: 81 levels)",
+        "ratio_b3": 0.516,   # 8.25 bpw (~1.031 B/w vs 2 B/w BF16)
+        "ratio_b5": 1.016,   # 16.25 bpw (~2.031 B/w vs 2 B/w BF16)
+        "speed_hint": "Base-3: 81 levels (8.25 bpw) | Base-5: 625 levels (16.25 bpw) — speed not measured on this PC",
         "warning": "Near-lossless runtime weights; exact bit-for-bit restore requires Lossless stop.",
     },
     {
@@ -121,9 +126,9 @@ SLIDER_STOPS: List[Dict[str, object]] = [
         "digits_b3": None,
         "digits_b5": None,
         "group_size": 16,
-        "ratio_b3": 0.980,
-        "ratio_b5": 1.045,
-        "speed_hint": "Bit-exact storage & restore (0 raw-bit diffs verified from disk)",
+        "ratio_b3": None,    # Model-dependent (measured by sampling during scan)
+        "ratio_b5": None,    # Model-dependent (measured by sampling during scan)
+        "speed_hint": "Bit-exact LQS3 storage & restore (0 raw-bit diffs verified from disk; size varies by model)",
         "warning": "",
     },
 ]
@@ -265,8 +270,90 @@ def read_safetensors_header(fp: Path) -> Tuple[dict, int]:
     return json.loads(hdr_bytes.decode("utf-8")), 8 + int(hdr_len)
 
 
+def _estimate_kv_bytes_per_token_from_config(src_dir: Path) -> Tuple[Optional[int], Optional[dict]]:
+    """Compute exact BF16/FP16 KV-cache bytes per token from sibling config.json (if present)."""
+    cfg_path = src_dir / "config.json"
+    if not cfg_path.is_file():
+        return None, None
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, None
+
+    # Unwrap multimodal/Omni text_config if present
+    sub = raw
+    if isinstance(raw.get("thinker_config"), dict):
+        sub = raw["thinker_config"].get("text_config") or raw["thinker_config"]
+    elif isinstance(raw.get("text_config"), dict):
+        sub = raw["text_config"]
+
+    layers = sub.get("num_hidden_layers") or sub.get("n_layer")
+    n_heads = sub.get("num_attention_heads") or sub.get("n_head")
+    hidden = sub.get("hidden_size") or sub.get("n_embd")
+    kv_heads = sub.get("num_key_value_heads") or n_heads
+    head_dim = sub.get("head_dim")
+    if head_dim is None and hidden and n_heads:
+        head_dim = int(hidden) // max(1, int(n_heads))
+    if not (layers and kv_heads and head_dim):
+        return None, None
+
+    # 2 (K + V) * layers * kv_heads * head_dim * 2 bytes (BF16/FP16 KV cache)
+    bytes_per_tok = 2 * int(layers) * int(kv_heads) * int(head_dim) * 2
+    return bytes_per_tok, {
+        "num_hidden_layers": int(layers),
+        "num_key_value_heads": int(kv_heads),
+        "head_dim": int(head_dim),
+    }
+
+
+def _sample_lossless_ratios(tensors: List[dict], sample_bytes_budget: int = 16384) -> Tuple[Optional[float], Optional[float]]:
+    """Measure real Base-3 & Base-5 lossless ratios on a small slice of actual model weights (<20 ms)."""
+    float_tensors = [t for t in tensors if t["dtype"] in _FLOAT_DTYPES and t["nbytes"] >= 64]
+    if not float_tensors:
+        return None, None
+    # Pick up to 4 representative float tensors (largest first)
+    float_tensors.sort(key=lambda t: t["nbytes"], reverse=True)
+    picks = float_tensors[:4]
+    per_pick = max(256, sample_bytes_budget // len(picks))
+
+    raw_total = 0
+    b3_total = 0
+    b5_total = 0
+    for t in picks:
+        dt = t["dtype"]
+        eb = _ST_DTYPE_BYTES[dt]
+        # Align read length to a whole number of 16-element groups
+        group_bytes = eb * DEFAULT_GROUP_SIZE_LOSSLESS
+        take = min(t["nbytes"], max(group_bytes, (per_pick // group_bytes) * group_bytes))
+        take = (take // eb) * eb
+        if take <= 0:
+            continue
+        # Sample near the middle of the tensor to avoid sparse edge padding
+        mid_off = ((max(0, t["nbytes"] - take) // 2) // eb) * eb
+        try:
+            with Path(t["file"]).open("rb") as fh:
+                fh.seek(int(t["abs_offset"]) + mid_off)
+                sample_raw = fh.read(take)
+        except OSError:
+            continue
+        if len(sample_raw) != take:
+            continue
+        blob3, _ = _pack_lossless_chunk(sample_raw, dt, base=3, group_size=DEFAULT_GROUP_SIZE_LOSSLESS)
+        blob5, _ = _pack_lossless_chunk(sample_raw, dt, base=5, group_size=DEFAULT_GROUP_SIZE_LOSSLESS)
+        raw_total += len(sample_raw)
+        b3_total += len(blob3)
+        b5_total += len(blob5)
+
+    if raw_total <= 0:
+        return None, None
+    return (b3_total / raw_total), (b5_total / raw_total)
+
+
+_NON_LINEAR_NAME_TOKENS = ("embed", "lm_head", "wte", "wpe", "freqs", "rotary", "shared")
+
+
 def quick_scan_safetensors(source_path: str | Path) -> dict:
-    """Instant (<50 ms, <10 MB RAM) read-only safetensors metadata scan."""
+    """Instant (<100 ms, <10 MB RAM) read-only safetensors metadata scan + honest KV & lossless sample."""
     p = Path(source_path)
     files = resolve_safetensors_files(p)
     tensors: List[dict] = []
@@ -276,6 +363,7 @@ def quick_scan_safetensors(source_path: str | Path) -> dict:
     total_params = 0
     total_bytes = 0
     linear_bytes = 0
+    linear_params = 0
 
     for fp in files:
         hdr, data_start = read_safetensors_header(fp)
@@ -298,7 +386,15 @@ def quick_scan_safetensors(source_path: str | Path) -> dict:
             expected_bytes = numel * _ST_DTYPE_BYTES[dt]
             if nbytes != expected_bytes:
                 raise ValueError(f"Byte mismatch for {name}: header={nbytes} vs expected={expected_bytes}")
-            is_linear = (len(shape) == 2 and shape[0] >= 64 and shape[1] >= 64 and dt in _FLOAT_DTYPES and "embed" not in name.lower() and "lm_head" not in name.lower())
+            low_name = name.lower()
+            is_linear = (
+                name.endswith(".weight")
+                and len(shape) == 2
+                and shape[0] >= 64
+                and shape[1] >= 64
+                and dt in _FLOAT_DTYPES
+                and not any(tok in low_name for tok in _NON_LINEAR_NAME_TOKENS)
+            )
             tensors.append({
                 "name": name,
                 "dtype": dt,
@@ -315,9 +411,14 @@ def quick_scan_safetensors(source_path: str | Path) -> dict:
             total_bytes += nbytes
             if is_linear:
                 linear_bytes += nbytes
+                linear_params += numel
 
     if not tensors:
         raise ValueError(f"No tensors found in {source_path}")
+
+    src_dir = p if p.is_dir() else p.parent
+    kv_bytes_per_tok, kv_arch = _estimate_kv_bytes_per_token_from_config(src_dir)
+    samp_b3, samp_b5 = _sample_lossless_ratios(tensors)
 
     return {
         "source_path": str(p.resolve()),
@@ -326,9 +427,14 @@ def quick_scan_safetensors(source_path: str | Path) -> dict:
         "total_params": total_params,
         "total_bytes": total_bytes,
         "linear_bytes": linear_bytes,
+        "linear_params": linear_params,
         "linear_share": (linear_bytes / total_bytes) if total_bytes > 0 else 0.0,
         "dtype_counts": dtype_counts,
         "dtype_bytes": dtype_bytes,
+        "kv_bytes_per_token": kv_bytes_per_tok,
+        "kv_arch": kv_arch,
+        "sampled_lossless_ratio_b3": round(samp_b3, 4) if samp_b3 is not None else None,
+        "sampled_lossless_ratio_b5": round(samp_b5, 4) if samp_b5 is not None else None,
         "tensors": tensors,
         "tensor_names": [t["name"] for t in tensors],
     }
@@ -556,8 +662,215 @@ def _encode_balanced_digits_int(val: int, base: int) -> List[int]:
     return out
 
 
-def _pack_lossless_chunk(raw_bytes: bytes, dt: str, base: int, group_size: int = DEFAULT_GROUP_SIZE_LOSSLESS) -> Tuple[bytes, dict]:
-    """Encode one chunk of raw IEEE-754 bytes losslessly into 2-stream Base-3 or Base-5."""
+_LQS3_DT_CODES: Dict[str, int] = {"BF16": 0, "F16": 1, "F32": 2}
+_NATIVE_LQS3_LOADED = False
+_NATIVE_LQS3_LIB: Optional[ctypes.CDLL] = None
+_NATIVE_LQS3_SOURCE = "python_fallback"
+
+
+def _bind_lqs3_c_lib(lib: ctypes.CDLL) -> bool:
+    if not (hasattr(lib, "studio_cpu_lqs3_encode_chunk") and hasattr(lib, "studio_cpu_lqs3_decode_chunk")):
+        return False
+    lib.studio_cpu_lqs3_encode_chunk.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.studio_cpu_lqs3_encode_chunk.restype = ctypes.c_int
+    lib.studio_cpu_lqs3_decode_chunk.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.studio_cpu_lqs3_decode_chunk.restype = ctypes.c_int
+    return True
+
+
+def _get_native_lqs3_lib() -> Optional[ctypes.CDLL]:
+    """Load prebuilt or temp-cached native C LQS3 lossless codec (never writes into source tree)."""
+    global _NATIVE_LQS3_LOADED, _NATIVE_LQS3_LIB, _NATIVE_LQS3_SOURCE
+    if _NATIVE_LQS3_LOADED:
+        return _NATIVE_LQS3_LIB
+    _NATIVE_LQS3_LOADED = True
+
+    here = Path(__file__).resolve().parent
+    root = here.parent
+    ext = ".dll" if sys.platform == "win32" else ".so"
+    lib_names = (f"studio_runtime_cpu{ext}", f"libstudio_runtime_cpu{ext}")
+
+    # 1. Try prebuilt native DLL/SO next to studio_prototype/ or packaged model's native/
+    for ndir in (root / "native", here / "native"):
+        if not ndir.is_dir():
+            continue
+        if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+            try:
+                os.add_dll_directory(str(ndir))
+            except OSError:
+                pass
+        for lname in lib_names:
+            cand = ndir / lname
+            if cand.is_file():
+                try:
+                    lib = ctypes.CDLL(str(cand))
+                    if _bind_lqs3_c_lib(lib):
+                        _NATIVE_LQS3_LIB = lib
+                        _NATIVE_LQS3_SOURCE = f"prebuilt:{cand.name}"
+                        return lib
+                except OSError:
+                    pass
+
+    # 2. Auto-compile into system temp cache from native_src/studio_runtime_cpu.c (if gcc/clang available)
+    src_c: Optional[Path] = None
+    for cand_c in (root / "native_src" / "studio_runtime_cpu.c", root / "native" / "src" / "studio_runtime_cpu.c"):
+        if cand_c.is_file():
+            src_c = cand_c
+            break
+    if src_c is None:
+        return None
+
+    cc = shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        return None
+
+    try:
+        src_hash = hashlib.sha256(src_c.read_bytes()).hexdigest()[:16]
+        cache_dir = Path(tempfile.gettempdir()) / "lqs3_native_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        out_lib = cache_dir / f"studio_lqs3_{src_hash}{ext}"
+        if not out_lib.is_file():
+            tmp_out = cache_dir / f".studio_lqs3_{src_hash}_{os.getpid()}{ext}"
+            cmd = [cc, "-O3", "-Wall", "-Wextra", "-Werror", "-shared"]
+            if sys.platform != "win32":
+                cmd.append("-fPIC")
+            else:
+                cmd.append("-static")
+            cmd.extend([str(src_c), "-o", str(tmp_out), "-lm"])
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode == 0 and tmp_out.is_file():
+                try:
+                    os.replace(str(tmp_out), str(out_lib))
+                except OSError:
+                    if not out_lib.is_file():
+                        out_lib = tmp_out
+            else:
+                if tmp_out.exists():
+                    try:
+                        tmp_out.unlink()
+                    except OSError:
+                        pass
+                return None
+
+        if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+            try:
+                os.add_dll_directory(str(cache_dir))
+            except OSError:
+                pass
+        lib = ctypes.CDLL(str(out_lib))
+        if _bind_lqs3_c_lib(lib):
+            _NATIVE_LQS3_LIB = lib
+            _NATIVE_LQS3_SOURCE = f"temp_cached:{out_lib.name}"
+            return lib
+    except Exception:
+        return None
+    return None
+
+
+def lqs3_native_backend_info() -> dict:
+    """Return active LQS3 lossless codec backend status (native C vs pure Python)."""
+    lib = _get_native_lqs3_lib()
+    return {"native_c_active": lib is not None, "backend": _NATIVE_LQS3_SOURCE}
+
+
+def _pack_lossless_chunk_c(
+    lib: ctypes.CDLL,
+    raw_bytes: bytes,
+    dt: str,
+    base: int,
+    group_size: int = DEFAULT_GROUP_SIZE_LOSSLESS,
+) -> Tuple[bytes, dict]:
+    dt_code = _LQS3_DT_CODES[dt]
+    elem_bytes = _ST_DTYPE_BYTES[dt]
+    n = len(raw_bytes) // elem_bytes
+    num_groups = (n + group_size - 1) // group_size if n > 0 else 0
+
+    raw_buf = (ctypes.c_uint8 * max(1, len(raw_bytes))).from_buffer_copy(raw_bytes) if raw_bytes else (ctypes.c_uint8 * 1)()
+    cap = max(4096, len(raw_bytes) * 3 + num_groups * 96 + 1024)
+    out_len = ctypes.c_size_t(0)
+    stats_arr = (ctypes.c_uint32 * 5)()
+
+    for _ in range(2):
+        out_buf = bytearray(cap)
+        out_c = (ctypes.c_uint8 * cap).from_buffer(out_buf)
+        rc = lib.studio_cpu_lqs3_encode_chunk(
+            ctypes.byref(raw_buf),
+            ctypes.c_uint32(n),
+            ctypes.c_int(dt_code),
+            ctypes.c_int(base),
+            ctypes.c_int(group_size),
+            ctypes.byref(out_c),
+            ctypes.c_size_t(cap),
+            ctypes.byref(out_len),
+            stats_arr,
+        )
+        del out_c
+        if rc == 0:
+            actual = int(out_len.value)
+            blob = bytes(memoryview(out_buf)[:actual])
+            ng = int(stats_arr[0])
+            tot_d = int(stats_arr[1])
+            return blob, {
+                "n_elems": n,
+                "num_groups": ng,
+                "avg_d": (tot_d / ng) if ng else 0.0,
+                "outlier_count": int(stats_arr[2]),
+                "neg_zero_count": int(stats_arr[3]),
+                "u8_shifts": bool(stats_arr[4]),
+                "encoded_bytes": actual,
+            }
+        if rc == -2 and int(out_len.value) > cap:
+            cap = int(out_len.value) + 64
+            continue
+        raise RuntimeError(f"studio_cpu_lqs3_encode_chunk failed with rc={rc}")
+    raise RuntimeError("studio_cpu_lqs3_encode_chunk failed after buffer resize")
+
+
+def _decode_lossless_chunk_c(lib: ctypes.CDLL, blob: bytes, dt: str) -> bytes:
+    dt_code = _LQS3_DT_CODES[dt]
+    elem_bytes = _ST_DTYPE_BYTES[dt]
+    if len(blob) < 32:
+        raise ValueError(f"Truncated LQS3 chunk ({len(blob)} bytes)")
+    n_elems = struct.unpack_from("<I", blob, 0)[0]
+    req_raw = n_elems * elem_bytes
+
+    in_c = (ctypes.c_uint8 * len(blob)).from_buffer_copy(blob)
+    out_buf = bytearray(max(1, req_raw))
+    out_c = (ctypes.c_uint8 * len(out_buf)).from_buffer(out_buf)
+    out_len = ctypes.c_size_t(0)
+    rc = lib.studio_cpu_lqs3_decode_chunk(
+        ctypes.byref(in_c),
+        ctypes.c_size_t(len(blob)),
+        ctypes.c_int(dt_code),
+        ctypes.byref(out_c),
+        ctypes.c_size_t(len(out_buf)),
+        ctypes.byref(out_len),
+    )
+    del out_c
+    if rc != 0:
+        raise RuntimeError(f"studio_cpu_lqs3_decode_chunk failed with rc={rc}")
+    return bytes(memoryview(out_buf)[: int(out_len.value)])
+
+
+def _pack_lossless_chunk_py(raw_bytes: bytes, dt: str, base: int, group_size: int = DEFAULT_GROUP_SIZE_LOSSLESS) -> Tuple[bytes, dict]:
+    """Pure-Python reference encoder for one chunk of raw IEEE-754 bytes into 2-stream Base-3 or Base-5."""
     uints = _raw_bytes_to_uints(raw_bytes, dt)
     n = len(uints)
     num_groups = (n + group_size - 1) // group_size
@@ -703,8 +1016,16 @@ def _pack_lossless_chunk(raw_bytes: bytes, dt: str, base: int, group_size: int =
     return blob, stats
 
 
-def decode_lossless_chunk(blob: bytes, dt: str) -> bytes:
-    """Decode one LQS3 lossless chunk back to exact raw IEEE-754 bytes."""
+def _pack_lossless_chunk(raw_bytes: bytes, dt: str, base: int, group_size: int = DEFAULT_GROUP_SIZE_LOSSLESS) -> Tuple[bytes, dict]:
+    """Encode one chunk of raw IEEE-754 bytes losslessly into 2-stream Base-3 or Base-5 (native C when available)."""
+    lib = _get_native_lqs3_lib()
+    if lib is not None and dt in _LQS3_DT_CODES and 1 <= group_size <= 16 and base in (3, 5):
+        return _pack_lossless_chunk_c(lib, raw_bytes, dt, base=base, group_size=group_size)
+    return _pack_lossless_chunk_py(raw_bytes, dt, base=base, group_size=group_size)
+
+
+def _decode_lossless_chunk_py(blob: bytes, dt: str) -> bytes:
+    """Pure-Python reference decoder for one LQS3 lossless chunk back to exact raw IEEE-754 bytes."""
     hdr_sz = struct.calcsize("<IBBBBIIIIII")
     (
         n,
@@ -792,6 +1113,14 @@ def decode_lossless_chunk(blob: bytes, dt: str) -> bytes:
         out_uints[idx] = neg_zero_raw
 
     return _uints_to_raw_bytes(out_uints, dt)
+
+
+def decode_lossless_chunk(blob: bytes, dt: str) -> bytes:
+    """Decode one LQS3 lossless chunk back to exact raw IEEE-754 bytes (native C when available)."""
+    lib = _get_native_lqs3_lib()
+    if lib is not None and dt in _LQS3_DT_CODES:
+        return _decode_lossless_chunk_c(lib, blob, dt)
+    return _decode_lossless_chunk_py(blob, dt)
 
 
 # ---------------------------------------------------------------------------
@@ -1247,6 +1576,7 @@ def convert_model_streaming(
             "peak_rss_under_cap": (peak_rss_seen <= ram_budget_mb) if ram_budget_mb > 0 else True,
             "elapsed_sec": round(elapsed_s, 3),
             "numpy_accelerated": HAS_NUMPY,
+            "lqs3_native_c_accelerated": bool(is_lossless and lqs3_native_backend_info()["native_c_active"]),
         }
     finally:
         if tmp_path is not None and tmp_path.exists():

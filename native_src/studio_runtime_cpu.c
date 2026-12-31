@@ -314,3 +314,627 @@ STUDIO_EXPORT int studio_cpu_matvec_b5_g128(
     (void)use_avx2;
     return 0;
 }
+
+/* =========================================================================
+ * Bit-Exact Lossless LQS3 Chunk Codec (Base-3 & Base-5, G<=16)
+ * 100% byte-for-byte wire-compatible with engine/low_ram_codec.py:
+ *   _pack_lossless_chunk() / decode_lossless_chunk()
+ *   dt_code: 0 = BF16 (2B), 1 = F16 (2B), 2 = F32 (4B)
+ *   Returns: 0 = OK, -1 = invalid args/corrupt input, -2 = out_buf too small, -3 = OOM
+ * ========================================================================= */
+#include <stdlib.h>
+#include <string.h>
+
+static inline int lqs3_ctz32(uint32_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(v);
+#else
+    int c = 0;
+    while ((v & 1u) == 0u) { v >>= 1; ++c; }
+    return c;
+#endif
+}
+
+static inline int lqs3_msb32(uint32_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return 31 - __builtin_clz(v);
+#else
+    int m = 0;
+    while (v > 1u) { v >>= 1; ++m; }
+    return m;
+#endif
+}
+
+static inline int lqs3_ctz64(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(v);
+#else
+    int c = 0;
+    while ((v & 1ull) == 0ull) { v >>= 1; ++c; }
+    return c;
+#endif
+}
+
+static inline int lqs3_msb64(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return 63 - __builtin_clzll(v);
+#else
+    int m = 0;
+    while (v > 1ull) { v >>= 1; ++m; }
+    return m;
+#endif
+}
+
+static inline uint16_t lqs3_rd_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t lqs3_rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static inline void lqs3_wr_u16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static inline void lqs3_wr_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+typedef struct {
+    int64_t mant_odd;
+    int32_t min_e;
+    int32_t max_e;
+    uint8_t is_nz_finite;
+    uint8_t is_special;
+    uint8_t is_neg_zero;
+} lqs3_decomp_t;
+
+static inline lqs3_decomp_t lqs3_decompose_one(uint32_t u, int dt_code) {
+    lqs3_decomp_t d;
+    d.mant_odd = 0;
+    d.min_e = 0;
+    d.max_e = 0;
+    d.is_nz_finite = 0;
+    d.is_special = 0;
+    d.is_neg_zero = 0;
+
+    int sign;
+    uint32_t exp_f, frac, mant;
+    int32_t base_e;
+
+    if (dt_code == 0) { /* BF16 */
+        sign = ((u >> 15) & 1u) ? -1 : 1;
+        exp_f = (u >> 7) & 0xFFu;
+        frac = u & 0x7Fu;
+        if (exp_f == 0u && frac == 0u) {
+            d.is_neg_zero = (sign < 0) ? 1u : 0u;
+            return d;
+        }
+        if (exp_f == 0xFFu) {
+            d.is_special = 1u;
+            return d;
+        }
+        mant = (exp_f == 0u) ? frac : (frac | 0x80u);
+        base_e = (exp_f == 0u) ? -133 : ((int32_t)exp_f - 134);
+    } else if (dt_code == 1) { /* F16 */
+        sign = ((u >> 15) & 1u) ? -1 : 1;
+        exp_f = (u >> 10) & 0x1Fu;
+        frac = u & 0x3FFu;
+        if (exp_f == 0u && frac == 0u) {
+            d.is_neg_zero = (sign < 0) ? 1u : 0u;
+            return d;
+        }
+        if (exp_f == 0x1Fu) {
+            d.is_special = 1u;
+            return d;
+        }
+        mant = (exp_f == 0u) ? frac : (frac | 0x400u);
+        base_e = (exp_f == 0u) ? -24 : ((int32_t)exp_f - 25);
+    } else { /* F32 */
+        sign = ((u >> 31) & 1u) ? -1 : 1;
+        exp_f = (u >> 23) & 0xFFu;
+        frac = u & 0x7FFFFFu;
+        if (exp_f == 0u && frac == 0u) {
+            d.is_neg_zero = (sign < 0) ? 1u : 0u;
+            return d;
+        }
+        if (exp_f == 0xFFu) {
+            d.is_special = 1u;
+            return d;
+        }
+        mant = (exp_f == 0u) ? frac : (frac | 0x800000u);
+        base_e = (exp_f == 0u) ? -149 : ((int32_t)exp_f - 150);
+    }
+
+    int tz = lqs3_ctz32(mant);
+    int msb = lqs3_msb32(mant);
+    d.mant_odd = (int64_t)(mant >> tz) * (int64_t)sign;
+    d.min_e = base_e + tz;
+    d.max_e = base_e + msb;
+    d.is_nz_finite = 1u;
+    return d;
+}
+
+static inline uint32_t lqs3_reconstruct_one(int64_t val_int, int32_t shift_e, int dt_code) {
+    if (val_int == 0) {
+        return 0u;
+    }
+    uint32_t sign_bit = (val_int < 0) ? 1u : 0u;
+    uint64_t mag = (val_int < 0)
+        ? ((uint64_t)(-(val_int + 1)) + 1ull)
+        : (uint64_t)val_int;
+    int tz = lqs3_ctz64(mag);
+    mag >>= tz;
+    int32_t e2 = -shift_e + tz;
+    int msb = lqs3_msb64(mag);
+    int32_t top_e = e2 + msb;
+
+    if (dt_code == 0) { /* BF16 */
+        if (top_e < -126) {
+            int32_t sh = e2 - (-133);
+            uint64_t frac = (sh >= 0)
+                ? ((sh < 64) ? (mag << sh) : 0ull)
+                : ((-sh < 64) ? (mag >> (-sh)) : 0ull);
+            return (sign_bit << 15) | (uint32_t)(frac & 0x7Fu);
+        }
+        int32_t exp_field = top_e + 127;
+        int32_t sh = 7 - msb;
+        uint64_t sig = (sh >= 0)
+            ? ((sh < 64) ? (mag << sh) : 0ull)
+            : ((-sh < 64) ? (mag >> (-sh)) : 0ull);
+        return (sign_bit << 15) | (((uint32_t)exp_field & 0xFFu) << 7) | (uint32_t)(sig & 0x7Fu);
+    }
+    if (dt_code == 1) { /* F16 */
+        if (top_e < -14) {
+            int32_t sh = e2 - (-24);
+            uint64_t frac = (sh >= 0)
+                ? ((sh < 64) ? (mag << sh) : 0ull)
+                : ((-sh < 64) ? (mag >> (-sh)) : 0ull);
+            return (sign_bit << 15) | (uint32_t)(frac & 0x3FFu);
+        }
+        int32_t exp_field = top_e + 15;
+        int32_t sh = 10 - msb;
+        uint64_t sig = (sh >= 0)
+            ? ((sh < 64) ? (mag << sh) : 0ull)
+            : ((-sh < 64) ? (mag >> (-sh)) : 0ull);
+        return (sign_bit << 15) | (((uint32_t)exp_field & 0x1Fu) << 10) | (uint32_t)(sig & 0x3FFu);
+    }
+    /* F32 */
+    if (top_e < -126) {
+        int32_t sh = e2 - (-149);
+        uint64_t frac = (sh >= 0)
+            ? ((sh < 64) ? (mag << sh) : 0ull)
+            : ((-sh < 64) ? (mag >> (-sh)) : 0ull);
+        return (sign_bit << 31) | (uint32_t)(frac & 0x7FFFFFu);
+    }
+    int32_t exp_field = top_e + 127;
+    int32_t sh = 23 - msb;
+    uint64_t sig = (sh >= 0)
+        ? ((sh < 64) ? (mag << sh) : 0ull)
+        : ((-sh < 64) ? (mag >> (-sh)) : 0ull);
+    return (sign_bit << 31) | (((uint32_t)exp_field & 0xFFu) << 23) | (uint32_t)(sig & 0x7FFFFFu);
+}
+
+typedef struct {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+} lqs3_buf_t;
+
+static int lqs3_buf_reserve(lqs3_buf_t *b, size_t need) {
+    if (need <= b->cap) {
+        return 0;
+    }
+    size_t ncap = (b->cap > 0) ? b->cap : 256u;
+    while (ncap < need) {
+        ncap <<= 1;
+    }
+    uint8_t *nd = (uint8_t *)realloc(b->data, ncap);
+    if (!nd) {
+        return -1;
+    }
+    b->data = nd;
+    b->cap = ncap;
+    return 0;
+}
+
+STUDIO_EXPORT int studio_cpu_lqs3_encode_chunk(
+    const uint8_t * restrict raw_bytes,
+    uint32_t       n_elems,
+    int            dt_code,
+    int            base,
+    int            group_size,
+    uint8_t       * restrict out_buf,
+    size_t         out_cap,
+    size_t        * restrict out_len,
+    uint32_t      * restrict out_stats_5 /* [num_groups, total_d, n_outliers, n_neg_zeros, use_u8_shift] */
+) {
+    if ((n_elems > 0 && !raw_bytes) || !out_buf || !out_len || !out_stats_5) {
+        return -1;
+    }
+    if (dt_code < 0 || dt_code > 2 || (base != 3 && base != 5) || group_size <= 0 || group_size > 16) {
+        return -1;
+    }
+
+    const uint32_t num_groups = (n_elems + (uint32_t)group_size - 1u) / (uint32_t)group_size;
+    const int elem_bytes = (dt_code == 2) ? 4 : 2;
+    const int out_rec_sz = 4 + elem_bytes;
+    const int nz_width = (base == 3) ? 1 : 2;
+    const int half = base / 2;
+
+    int32_t *shifts = num_groups ? (int32_t *)malloc((size_t)num_groups * sizeof(int32_t)) : NULL;
+    uint8_t *group_d = num_groups ? (uint8_t *)malloc((size_t)num_groups) : NULL;
+    if (num_groups && (!shifts || !group_d)) {
+        free(shifts);
+        free(group_d);
+        return -3;
+    }
+
+    lqs3_buf_t nz_masks = { NULL, 0, 0 };
+    lqs3_buf_t payload  = { NULL, 0, 0 };
+    lqs3_buf_t outliers = { NULL, 0, 0 };
+    lqs3_buf_t neg_zeros = { NULL, 0, 0 };
+
+    /* Pre-size dynamic buffers near typical 1.2x weight size to minimize reallocs */
+    if (num_groups > 0) {
+        if (lqs3_buf_reserve(&nz_masks, (size_t)num_groups * 16u) != 0 ||
+            lqs3_buf_reserve(&payload, (size_t)n_elems * (size_t)elem_bytes + 64u) != 0) {
+            free(shifts); free(group_d);
+            free(nz_masks.data); free(payload.data);
+            return -3;
+        }
+    }
+
+    uint64_t bit_buf = 0ull;
+    int bit_cnt = 0;
+    uint32_t total_d = 0u;
+    uint32_t n_outliers = 0u;
+    uint32_t n_neg_zeros = 0u;
+    int use_u8_shift = 1;
+    int rc = 0;
+
+    for (uint32_t g = 0; g < num_groups; ++g) {
+        const uint32_t g0 = g * (uint32_t)group_size;
+        const uint32_t g_len = (n_elems - g0 < (uint32_t)group_size) ? (n_elems - g0) : (uint32_t)group_size;
+
+        uint32_t raw_u[16];
+        lqs3_decomp_t dec[16];
+        int has_nz = 0;
+        int32_t g_max_e = -2147483647;
+
+        for (uint32_t k = 0; k < g_len; ++k) {
+            const uint8_t *ep = raw_bytes + (size_t)(g0 + k) * (size_t)elem_bytes;
+            uint32_t u = (dt_code == 2) ? lqs3_rd_u32(ep) : (uint32_t)lqs3_rd_u16(ep);
+            raw_u[k] = u;
+            dec[k] = lqs3_decompose_one(u, dt_code);
+            if (dec[k].is_nz_finite) {
+                if (!has_nz || dec[k].max_e > g_max_e) {
+                    g_max_e = dec[k].max_e;
+                }
+                has_nz = 1;
+            }
+            if (dec[k].is_special) {
+                if (lqs3_buf_reserve(&outliers, outliers.len + (size_t)out_rec_sz) != 0) { rc = -3; goto cleanup; }
+                lqs3_wr_u32(outliers.data + outliers.len, g0 + k);
+                if (dt_code == 2) lqs3_wr_u32(outliers.data + outliers.len + 4, u);
+                else lqs3_wr_u16(outliers.data + outliers.len + 4, (uint16_t)u);
+                outliers.len += (size_t)out_rec_sz;
+                ++n_outliers;
+            } else if (dec[k].is_neg_zero) {
+                if (lqs3_buf_reserve(&neg_zeros, neg_zeros.len + 4u) != 0) { rc = -3; goto cleanup; }
+                lqs3_wr_u32(neg_zeros.data + neg_zeros.len, g0 + k);
+                neg_zeros.len += 4u;
+                ++n_neg_zeros;
+            }
+        }
+
+        if (!has_nz) {
+            shifts[g] = 0;
+            group_d[g] = 0u;
+            continue;
+        }
+
+        const int32_t min_dense_e = g_max_e - 55; /* MAX_EXACT_BITS - 1 */
+        int has_dense = 0;
+        int32_t dense_min_e = 0;
+
+        for (uint32_t k = 0; k < g_len; ++k) {
+            if (!dec[k].is_nz_finite) continue;
+            if (dec[k].min_e < min_dense_e) {
+                if (lqs3_buf_reserve(&outliers, outliers.len + (size_t)out_rec_sz) != 0) { rc = -3; goto cleanup; }
+                lqs3_wr_u32(outliers.data + outliers.len, g0 + k);
+                if (dt_code == 2) lqs3_wr_u32(outliers.data + outliers.len + 4, raw_u[k]);
+                else lqs3_wr_u16(outliers.data + outliers.len + 4, (uint16_t)raw_u[k]);
+                outliers.len += (size_t)out_rec_sz;
+                ++n_outliers;
+            } else {
+                if (!has_dense || dec[k].min_e < dense_min_e) {
+                    dense_min_e = dec[k].min_e;
+                }
+                has_dense = 1;
+            }
+        }
+
+        if (!has_dense) {
+            shifts[g] = 0;
+            group_d[g] = 0u;
+            continue;
+        }
+
+        const int32_t shift_e = -dense_min_e;
+        shifts[g] = shift_e;
+        if (shift_e < 0 || shift_e > 255) {
+            use_u8_shift = 0;
+        }
+
+        int8_t lane_digits[16][44];
+        uint8_t lane_len[16];
+        uint8_t d_max = 0u;
+
+        for (uint32_t k = 0; k < g_len; ++k) {
+            if (!dec[k].is_nz_finite || dec[k].min_e < min_dense_e) {
+                lane_len[k] = 0u;
+                continue;
+            }
+            const uint32_t sh_amt = (uint32_t)(dec[k].min_e + shift_e);
+            const uint64_t mag = (dec[k].mant_odd < 0)
+                ? (uint64_t)(-dec[k].mant_odd)
+                : (uint64_t)dec[k].mant_odd;
+            const uint64_t smag = mag << sh_amt;
+            int64_t v = (dec[k].mant_odd < 0) ? -(int64_t)smag : (int64_t)smag;
+            uint8_t dl = 0u;
+            while (v != 0) {
+                int64_t r = v % base;
+                if (r < 0) r += base;
+                if (r > half) r -= base;
+                lane_digits[k][dl++] = (int8_t)r;
+                v = (v - r) / base;
+            }
+            lane_len[k] = dl;
+            if (dl > d_max) d_max = dl;
+        }
+
+        group_d[g] = d_max;
+        total_d += (uint32_t)d_max;
+
+        if (d_max > 0) {
+            if (lqs3_buf_reserve(&nz_masks, nz_masks.len + (size_t)d_max * 2u) != 0) { rc = -3; goto cleanup; }
+            if (lqs3_buf_reserve(&payload, payload.len + ((size_t)d_max * (size_t)g_len * (size_t)nz_width + 16u) / 8u + 4u) != 0) { rc = -3; goto cleanup; }
+
+            for (int p = (int)d_max - 1; p >= 0; --p) {
+                uint16_t mask = 0u;
+                for (uint32_t k = 0; k < g_len; ++k) {
+                    int8_t dig = (p < (int)lane_len[k]) ? lane_digits[k][p] : 0;
+                    if (dig != 0) {
+                        mask |= (uint16_t)(1u << k);
+                        uint32_t code;
+                        if (base == 3) {
+                            code = (dig > 0) ? 1u : 0u;
+                        } else {
+                            code = (dig < 0) ? (uint32_t)(dig + 2) : (uint32_t)(dig + 1);
+                        }
+                        bit_buf |= ((uint64_t)code) << bit_cnt;
+                        bit_cnt += nz_width;
+                        while (bit_cnt >= 8) {
+                            payload.data[payload.len++] = (uint8_t)(bit_buf & 0xFFu);
+                            bit_buf >>= 8;
+                            bit_cnt -= 8;
+                        }
+                    }
+                }
+                lqs3_wr_u16(nz_masks.data + nz_masks.len, mask);
+                nz_masks.len += 2u;
+            }
+        }
+    }
+
+    if (bit_cnt > 0) {
+        if (lqs3_buf_reserve(&payload, payload.len + 1u) != 0) { rc = -3; goto cleanup; }
+        payload.data[payload.len++] = (uint8_t)(bit_buf & 0xFFu);
+    }
+
+    const size_t shift_bytes_len = (size_t)num_groups * (use_u8_shift ? 1u : 2u);
+    const size_t gd_bytes_len = (size_t)num_groups;
+    const size_t total_out = 32u + shift_bytes_len + gd_bytes_len + nz_masks.len + payload.len + outliers.len + neg_zeros.len;
+    *out_len = total_out;
+    if (total_out > out_cap) {
+        rc = -2;
+        goto cleanup;
+    }
+
+    /* Header <IBBBBIIIIII (32 bytes) */
+    lqs3_wr_u32(out_buf + 0, n_elems);
+    out_buf[4] = use_u8_shift ? 0u : 1u;
+    out_buf[5] = (uint8_t)base;
+    out_buf[6] = (uint8_t)group_size;
+    out_buf[7] = 0u;
+    lqs3_wr_u32(out_buf + 8,  (uint32_t)shift_bytes_len);
+    lqs3_wr_u32(out_buf + 12, (uint32_t)gd_bytes_len);
+    lqs3_wr_u32(out_buf + 16, (uint32_t)nz_masks.len);
+    lqs3_wr_u32(out_buf + 20, (uint32_t)payload.len);
+    lqs3_wr_u32(out_buf + 24, n_outliers);
+    lqs3_wr_u32(out_buf + 28, n_neg_zeros);
+
+    size_t pos = 32u;
+    if (use_u8_shift) {
+        for (uint32_t g = 0; g < num_groups; ++g) {
+            out_buf[pos++] = (uint8_t)shifts[g];
+        }
+    } else {
+        for (uint32_t g = 0; g < num_groups; ++g) {
+            lqs3_wr_u16(out_buf + pos, (uint16_t)(int16_t)shifts[g]);
+            pos += 2u;
+        }
+    }
+    if (gd_bytes_len) { memcpy(out_buf + pos, group_d, gd_bytes_len); pos += gd_bytes_len; }
+    if (nz_masks.len) { memcpy(out_buf + pos, nz_masks.data, nz_masks.len); pos += nz_masks.len; }
+    if (payload.len)  { memcpy(out_buf + pos, payload.data, payload.len); pos += payload.len; }
+    if (outliers.len) { memcpy(out_buf + pos, outliers.data, outliers.len); pos += outliers.len; }
+    if (neg_zeros.len){ memcpy(out_buf + pos, neg_zeros.data, neg_zeros.len); pos += neg_zeros.len; }
+
+    out_stats_5[0] = num_groups;
+    out_stats_5[1] = total_d;
+    out_stats_5[2] = n_outliers;
+    out_stats_5[3] = n_neg_zeros;
+    out_stats_5[4] = (uint32_t)use_u8_shift;
+
+cleanup:
+    free(shifts);
+    free(group_d);
+    free(nz_masks.data);
+    free(payload.data);
+    free(outliers.data);
+    free(neg_zeros.data);
+    return rc;
+}
+
+STUDIO_EXPORT int studio_cpu_lqs3_decode_chunk(
+    const uint8_t * restrict blob,
+    size_t         blob_len,
+    int            dt_code,
+    uint8_t       * restrict out_raw,
+    size_t         out_raw_cap,
+    size_t        * restrict out_raw_len
+) {
+    if (!blob || blob_len < 32u || !out_raw || !out_raw_len || dt_code < 0 || dt_code > 2) {
+        return -1;
+    }
+
+    const uint32_t n_elems     = lqs3_rd_u32(blob + 0);
+    const uint8_t  shift_code  = blob[4];
+    const uint8_t  base        = blob[5];
+    const uint8_t  group_size  = blob[6];
+    const uint32_t len_shift   = lqs3_rd_u32(blob + 8);
+    const uint32_t len_gd      = lqs3_rd_u32(blob + 12);
+    const uint32_t len_masks   = lqs3_rd_u32(blob + 16);
+    const uint32_t len_payload = lqs3_rd_u32(blob + 20);
+    const uint32_t n_outliers  = lqs3_rd_u32(blob + 24);
+    const uint32_t n_neg_zeros = lqs3_rd_u32(blob + 28);
+
+    if ((base != 3u && base != 5u) || group_size == 0u || group_size > 16u || shift_code > 1u) {
+        return -1;
+    }
+
+    const size_t elem_bytes = (dt_code == 2) ? 4u : 2u;
+    const size_t out_rec_sz = 4u + elem_bytes;
+    const size_t req_raw = (size_t)n_elems * elem_bytes;
+    *out_raw_len = req_raw;
+    if (req_raw > out_raw_cap) {
+        return -2;
+    }
+
+    const size_t off_shift   = 32u;
+    const size_t off_gd      = off_shift + (size_t)len_shift;
+    const size_t off_masks   = off_gd + (size_t)len_gd;
+    const size_t off_payload = off_masks + (size_t)len_masks;
+    const size_t off_out     = off_payload + (size_t)len_payload;
+    const size_t off_nz      = off_out + (size_t)n_outliers * out_rec_sz;
+    const size_t off_end     = off_nz + (size_t)n_neg_zeros * 4u;
+    if (off_end > blob_len) {
+        return -1;
+    }
+    if ((size_t)len_shift < (size_t)len_gd * (shift_code == 0u ? 1u : 2u)) {
+        return -1;
+    }
+
+    const uint8_t *shift_ptr = blob + off_shift;
+    const uint8_t *gd_ptr    = blob + off_gd;
+    const uint8_t *mask_ptr  = blob + off_masks;
+    const uint8_t *pay_ptr   = blob + off_payload;
+    const uint8_t *out_ptr   = blob + off_out;
+    const uint8_t *nz_ptr    = blob + off_nz;
+
+    if (req_raw > 0u) {
+        memset(out_raw, 0, req_raw);
+    }
+
+    const int nz_width = (base == 3u) ? 1 : 2;
+    const uint32_t nz_mask_bits = (1u << nz_width) - 1u;
+    static const int8_t b3_dec[2] = { -1, 1 };
+    static const int8_t b5_dec[4] = { -2, -1, 1, 2 };
+
+    size_t bit_pos = 0u;
+    size_t mask_pos = 0u;
+
+    for (uint32_t g = 0; g < len_gd; ++g) {
+        const uint8_t d_max = gd_ptr[g];
+        if (d_max == 0u) {
+            continue;
+        }
+        const uint32_t g0 = g * (uint32_t)group_size;
+        if (g0 >= n_elems) {
+            break;
+        }
+        const uint32_t g_len = (n_elems - g0 < (uint32_t)group_size) ? (n_elems - g0) : (uint32_t)group_size;
+        int64_t accs[16];
+        for (uint32_t k = 0; k < g_len; ++k) accs[k] = 0;
+
+        for (uint32_t d = 0; d < (uint32_t)d_max; ++d) {
+            if (mask_pos + 2u > (size_t)len_masks) {
+                return -1;
+            }
+            const uint16_t mask = lqs3_rd_u16(mask_ptr + mask_pos);
+            mask_pos += 2u;
+            for (uint32_t k = 0; k < g_len; ++k) {
+                int64_t acc = accs[k] * (int64_t)base;
+                if ((mask >> k) & 1u) {
+                    const size_t byte_i = bit_pos >> 3;
+                    const unsigned bit_off = (unsigned)(bit_pos & 7u);
+                    if (byte_i >= (size_t)len_payload) {
+                        return -1;
+                    }
+                    uint32_t val = (uint32_t)(pay_ptr[byte_i] >> bit_off);
+                    if (bit_off + (unsigned)nz_width > 8u && byte_i + 1u < (size_t)len_payload) {
+                        val |= (uint32_t)pay_ptr[byte_i + 1u] << (8u - bit_off);
+                    }
+                    bit_pos += (size_t)nz_width;
+                    const uint32_t code = val & nz_mask_bits;
+                    acc += (base == 3u) ? (int64_t)b3_dec[code] : (int64_t)b5_dec[code];
+                }
+                accs[k] = acc;
+            }
+        }
+
+        const int32_t sh = (shift_code == 0u)
+            ? (int32_t)shift_ptr[g]
+            : (int32_t)(int16_t)lqs3_rd_u16(shift_ptr + (size_t)g * 2u);
+
+        for (uint32_t k = 0; k < g_len; ++k) {
+            if (accs[k] != 0) {
+                const uint32_t raw_u = lqs3_reconstruct_one(accs[k], sh, dt_code);
+                uint8_t *dst = out_raw + (size_t)(g0 + k) * elem_bytes;
+                if (dt_code == 2) lqs3_wr_u32(dst, raw_u);
+                else lqs3_wr_u16(dst, (uint16_t)raw_u);
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < n_outliers; ++i) {
+        const uint8_t *rec = out_ptr + (size_t)i * out_rec_sz;
+        const uint32_t idx = lqs3_rd_u32(rec);
+        if (idx >= n_elems) return -1;
+        uint8_t *dst = out_raw + (size_t)idx * elem_bytes;
+        if (dt_code == 2) lqs3_wr_u32(dst, lqs3_rd_u32(rec + 4));
+        else lqs3_wr_u16(dst, lqs3_rd_u16(rec + 4));
+    }
+
+    const uint32_t neg_zero_raw = (dt_code == 2) ? 0x80000000u : 0x8000u;
+    for (uint32_t i = 0; i < n_neg_zeros; ++i) {
+        const uint32_t idx = lqs3_rd_u32(nz_ptr + (size_t)i * 4u);
+        if (idx >= n_elems) return -1;
+        uint8_t *dst = out_raw + (size_t)idx * elem_bytes;
+        if (dt_code == 2) lqs3_wr_u32(dst, neg_zero_raw);
+        else lqs3_wr_u16(dst, (uint16_t)neg_zero_raw);
+    }
+
+    return 0;
+}
+

@@ -132,12 +132,41 @@ def _try_compile_cuda_native(src_cu: Path, out_dir: Path, log_cb: Optional[Calla
         "--shared",
     ]
     if sys.platform == "win32":
-        cmd.extend(["-Xcompiler", "/MD"])
+        # Use "-MD" (not "/MD") so MSYS2 / Git Bash NEVER mangles "/MD" into a POSIX path;
+        # MSVC cl.exe accepts "-MD" identically.
+        cmd.extend(["-Xcompiler", "-MD"])
     else:
         cmd.extend(["-Xcompiler", "-fPIC"])
     cmd.extend([str(src_cu), "-o", str(out_lib)])
 
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    # On Windows, if cl.exe is not yet on PATH, try initializing Visual Studio Build Tools via vswhere/vcvars64.bat
+    if sys.platform == "win32" and not shutil.which("cl"):
+        vcvars = None
+        vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+        if vswhere.is_file():
+            try:
+                p_vs = subprocess.run(
+                    [str(vswhere), "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
+                    capture_output=True, text=True, check=False,
+                )
+                inst = p_vs.stdout.strip()
+                if inst:
+                    cand_vc = Path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+                    if cand_vc.is_file():
+                        vcvars = cand_vc
+            except OSError:
+                vcvars = None
+        if vcvars is not None:
+            nvcc_line = " ".join(f'"{a}"' if " " in str(a) else str(a) for a in cmd)
+            proc = subprocess.run(
+                ["cmd.exe", "/c", f'call "{vcvars}" >nul && {nvcc_line}'],
+                capture_output=True, text=True,
+            )
+        else:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+    else:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+
     if proc.returncode != 0:
         msg = (proc.stderr or proc.stdout).strip()[:300]
         if log_cb:
@@ -200,6 +229,7 @@ from continual_memory import ContinualMemoryBridge, ParameterGrowthBank, verify_
 from runtime_loader import (  # noqa: E402
     StudioArchiveReader,
     StudioLiveModel,
+    diagnose_loaded_model_vs_reference,
     load_native_cpu_lib,
     verify_archive_matvec_on_disk,
 )
@@ -549,6 +579,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="Verify bundled native DLL/SO against exact oracle")
     ap.add_argument("--verify-archive", action="store_true", help="Verify on-disk .lqp weights via native C DLL")
     ap.add_argument("--verify-seed", action="store_true", help="Verify Base-5/Base-3 seed SHA-256, native DLL, disk oracle & frozen shards")
+    ap.add_argument("--diagnose-vs", type=str, default=None, metavar="ORIG_MODEL_DIR", help="Audit loaded buffers, raw params, logits & PPL directly against original HF model dir")
     ap.add_argument("--info", action="store_true", help="Show package metadata, growth & memory stats and exit")
     args = ap.parse_args()
 
@@ -558,6 +589,10 @@ def main() -> int:
         return run_archive_verify(cfg)
     if args.verify_seed:
         return run_seed_verify(cfg, receipt)
+    if args.diagnose_vs:
+        rep = diagnose_loaded_model_vs_reference(PKG_ROOT, args.diagnose_vs, device_target=args.device)
+        print(json.dumps(rep, indent=2))
+        return 0 if (not rep["buffer_mismatches"] and not rep["param_mismatches"]) else 1
 
     weights_path = PKG_ROOT / cfg["weights_file"]
     reader = StudioArchiveReader(weights_path) if weights_path.is_file() else None
@@ -766,6 +801,19 @@ def package_converted_model(
         if cand.is_file():
             shutil.copy2(cand, model_files_dir / fname)
             copied_support.append(fname)
+    # If config.json declares custom HF `auto_map` code (e.g. MiniMind modeling_*.py),
+    # copy local *.py files so offline loading with trust_remote_code=True works cleanly.
+    cfg_src_path = src_dir / "config.json"
+    if cfg_src_path.is_file():
+        try:
+            cfg_raw = json.loads(cfg_src_path.read_text(encoding="utf-8"))
+            if isinstance(cfg_raw.get("auto_map"), dict) and cfg_raw["auto_map"]:
+                for py_cand in sorted(src_dir.glob("*.py")):
+                    if py_cand.is_file() and py_cand.name not in copied_support:
+                        shutil.copy2(py_cand, model_files_dir / py_cand.name)
+                        copied_support.append(py_cand.name)
+        except (OSError, json.JSONDecodeError):
+            pass
     for lname in UPSTREAM_LICENSE_NAMES:
         cand = src_dir / lname
         if cand.is_file():
@@ -792,10 +840,22 @@ def package_converted_model(
         "gcc -O3 -fopenmp -Wall -Wextra -Werror -shared -static \"%~dp0src\\studio_runtime_cpu.c\" -o \"%~dp0studio_runtime_cpu.dll\" -lm 2>nul || (\n"
         "  gcc -O3 -Wall -Wextra -Werror -shared -static \"%~dp0src\\studio_runtime_cpu.c\" -o \"%~dp0studio_runtime_cpu.dll\" -lm\n"
         ")\n"
-        "where nvcc >nul 2>nul && (\n"
-        "  echo Building multi-arch studio_runtime_cuda.dll...\n"
-        "  nvcc -O3 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_89,code=compute_89 --shared -Xcompiler \"/MD\" \"%~dp0src\\studio_runtime_cuda.cu\" -o \"%~dp0studio_runtime_cuda.dll\"\n"
-        ") || echo nvcc not found; skipping optional CUDA DLL build.\n"
+        "where nvcc >nul 2>nul\n"
+        "if errorlevel 1 (\n"
+        "  echo nvcc not found; skipping optional CUDA DLL build.\n"
+        "  exit /b 0\n"
+        ")\n"
+        "where cl >nul 2>nul\n"
+        "if errorlevel 1 (\n"
+        "  set \"VSWHERE=%ProgramFiles(x86)%\\Microsoft Visual Studio\\Installer\\vswhere.exe\"\n"
+        "  if exist \"%VSWHERE%\" (\n"
+        "    for /f \"usebackq tokens=*\" %%I in (`\"%VSWHERE%\" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (\n"
+        "      if exist \"%%I\\VC\\Auxiliary\\Build\\vcvars64.bat\" call \"%%I\\VC\\Auxiliary\\Build\\vcvars64.bat\" >nul\n"
+        "    )\n"
+        "  )\n"
+        ")\n"
+        "echo Building multi-arch studio_runtime_cuda.dll [-Xcompiler -MD]...\n"
+        "nvcc -O3 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_89,code=compute_89 --shared -Xcompiler \"-MD\" \"%~dp0src\\studio_runtime_cuda.cu\" -o \"%~dp0studio_runtime_cuda.dll\"\n"
     )
     build_sh = (
         "#!/usr/bin/env bash\n"
@@ -870,7 +930,11 @@ def package_converted_model(
     run_bat = (
         "@echo off\n"
         "setlocal\n"
-        f"python \"%~dp0launch_model.py\" --device {device_norm} --context-len {int(context_len)} %*\n"
+        "rem First choice: STUDIO_PYTHON, then the Python that made this package, then PATH.\n"
+        "set \"PYEXE=%STUDIO_PYTHON%\"\n"
+        f"if not defined PYEXE if exist \"{sys.executable}\" set \"PYEXE={sys.executable}\"\n"
+        "if not defined PYEXE set \"PYEXE=python\"\n"
+        f"\"%PYEXE%\" -X utf8 \"%~dp0launch_model.py\" --device {device_norm} --context-len {int(context_len)} %*\n"
         "pause\n"
     )
     (pkg / "Run_Model.bat").write_text(run_bat, encoding="utf-8")

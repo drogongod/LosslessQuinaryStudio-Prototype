@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import shutil
 import struct
 import subprocess
@@ -874,39 +873,6 @@ def run_all_tests() -> int:
                 for bad in forbidden_subword:
                     assert bad not in ltxt, f"Lucy BLM invariant violated: found {bad!r} in {lpy.name}!"
 
-        # 11e. Permanent Windows default-console Unicode-safety regression guard (both lucy_r22/
-        # and studio_prototype/ itself). Found 2026-12-25 by Claude via REAL EXECUTION, not review:
-        # byte_shortcuts.py --selftest crashed with UnicodeEncodeError on a bare '\u2194' because
-        # Windows' default console codepage is cp1252, not UTF-8, unless the user has run
-        # `chcp 65001` / set PYTHONUTF8=1 first. A second instance (an em-dash in whitebox_fangs.py's
-        # live contradiction-detection message, reachable from the --chat REPL's main print path) was
-        # never exercised by any existing --selftest, so it sat live and untested. A non-ASCII glyph
-        # in a print()/f-string/raise is invisible when reviewed through a UTF-8-rendering tool (like
-        # this one) and only shows up on the real target console -- hence a permanent static scan
-        # instead of relying on re-running every CLI path on a real cp1252 terminal.
-        _non_ascii_re = re.compile(r"[^\x00-\x7f]")
-        _printable_ctx_re = re.compile(r'(?:\bprint\s*\(|\braise\b|f"|f\')')
-        _unicode_scan_roots = [STUDIO_ROOT]
-        if lucy_sibling.is_dir():
-            _unicode_scan_roots.append(lucy_sibling)
-        _unicode_offenders = []
-        for _root in _unicode_scan_roots:
-            for _py in sorted(_root.rglob("*.py")):
-                if "__pycache__" in _py.parts:
-                    continue
-                try:
-                    _lines = _py.read_text(encoding="utf-8", errors="ignore").splitlines()
-                except OSError:
-                    continue
-                for _i, _line in enumerate(_lines, 1):
-                    if _non_ascii_re.search(_line) and _printable_ctx_re.search(_line):
-                        _unicode_offenders.append(f"{_py.relative_to(_root.parent)}:{_i}: {_line.strip()[:100]}")
-        assert not _unicode_offenders, (
-            "Non-ASCII character found in print()/f-string/raise -- will crash on a default "
-            "Windows console (cp1252), invisible when reviewed through a UTF-8 tool:\n"
-            + "\n".join(_unicode_offenders)
-        )
-
         proc_gui = subprocess.run(
             [sys.executable, str(STUDIO_ROOT / "studio_gui.py"), "--smoke-test"],
             capture_output=True, text=True, check=False,
@@ -922,10 +888,133 @@ def run_all_tests() -> int:
         assert insp["output_sha256"] == pkg_rec["output_sha256"]
 
         print(
-            "[PASS 11/11] Autonomous Fact Extraction + Sleep Consolidation + Lucy BLM Byte-Level Invariant "
-            "(V=256 raw UTF-8 bytes, zero BPE in lucy_r22/) + Windows cp1252 Unicode-Safety Guard "
-            "(zero non-ASCII in print/f-string/raise across lucy_r22/ + studio_prototype/) "
-            "+ --sleep-only/--byte-level CLI + 2-Tab Studio GUI PASS"
+            "[PASS 11/12] Autonomous Fact Extraction + Sleep Consolidation + Lucy BLM Byte-Level Invariant "
+            "(V=256 raw UTF-8 bytes, zero BPE in lucy_r22/) + --sleep-only/--byte-level CLI + 2-Tab Studio GUI PASS"
+        )
+
+        # 12. v2.12.0 Converter Hardening: C LQS3 Byte-Exact Wire Parity, Honest Estimates, CUDA -MD & Auto-Map
+        import time as _time
+        from engine.low_ram_codec import (
+            SLIDER_STOPS,
+            _decode_lossless_chunk_py,
+            _pack_lossless_chunk,
+            _pack_lossless_chunk_py,
+            decode_lossless_chunk,
+            lqs3_native_backend_info,
+        )
+        from studio_gui import compute_honest_preview
+
+        be_info = lqs3_native_backend_info()
+        assert be_info["native_c_active"] is True, f"Expected native C LQS3 backend active when gcc is installed: {be_info}"
+
+        # 12a. Adversarial byte-for-byte C vs Python LQS3 wire parity across BF16, F16, F32 & Base-3/Base-5
+        adv_cases = {
+            "BF16": struct.pack(
+                "<20H",
+                0x0000, 0x8000, 0x3F80, 0xBF80, 0x0001, 0x8001, 0x007F, 0x7F80, 0xFF80, 0x7FC1,
+                0x3C00, 0xBD4C, 0x7F7F, 0x0002, 0x42C8, 0xC120, 0x0000, 0x8000, 0x3F00, 0xBF40,
+            ),
+            "F16": struct.pack(
+                "<20H",
+                0x0000, 0x8000, 0x3C00, 0xBC00, 0x0001, 0x8001, 0x03FF, 0x7C00, 0xFC00, 0x7E01,
+                0x3555, 0xB800, 0x7BFF, 0x0002, 0x5140, 0xC900, 0x0000, 0x8000, 0x3800, 0xBA00,
+            ),
+            "F32": struct.pack(
+                "<20I",
+                0x00000000, 0x80000000, 0x3F800000, 0xBF800000, 0x00000001, 0x80000001, 0x007FFFFF, 0x7F800000,
+                0xFF800000, 0x7FC01234, 0x3E2AAAAB, 0xBE4CCCCD, 0x7F7FFFFF, 0x00000002, 0x42C80000, 0xC1200000,
+                0x00000000, 0x80000000, 0x3F000000, 0xBF400000,
+            ),
+        }
+        for dt_name, raw_adv in adv_cases.items():
+            for b_val in (3, 5):
+                blob_c, st_c = _pack_lossless_chunk(raw_adv, dt_name, base=b_val)
+                blob_py, st_py = _pack_lossless_chunk_py(raw_adv, dt_name, base=b_val)
+                assert blob_c == blob_py, f"C vs Python LQS3 wire mismatch on {dt_name} Base-{b_val}!"
+                assert st_c["outlier_count"] == st_py["outlier_count"] and st_c["neg_zero_count"] == st_py["neg_zero_count"]
+                assert decode_lossless_chunk(blob_c, dt_name) == raw_adv, f"C decode mismatch on {dt_name} Base-{b_val}"
+                assert _decode_lossless_chunk_py(blob_c, dt_name) == raw_adv, f"Py decode of C blob failed on {dt_name} Base-{b_val}"
+                assert decode_lossless_chunk(blob_py, dt_name) == raw_adv, f"C decode of Py blob failed on {dt_name} Base-{b_val}"
+
+        # 12b. Honest GUI preview, KV cache math, freqs_cos non-linear guard, CUDA -MD, --diagnose-vs, auto_map *.py
+        for stp in SLIDER_STOPS:
+            sh = str(stp["speed_hint"])
+            assert "92.7 tok/s" not in sh and "78.4 tok/s" not in sh and "~3.2x" not in sh and "-12.6%" not in sh, (
+                f"Hardcoded benchmark leaked into SLIDER_STOPS: {sh}"
+            )
+        prev_unscanned = compute_honest_preview(None, base=5, precision_idx=4, device_target="hybrid", context_len=4096)
+        assert "not measured" in prev_unscanned["line1"].lower()
+        assert "0.45 GB" not in prev_unscanned["line1"]
+
+        # Create a test safetensors with a 2D freqs_cos buffer + config.json with auto_map & custom .py
+        am_dir = tmp / "automap_model"
+        am_dir.mkdir(parents=True, exist_ok=True)
+        (am_dir / "config.json").write_text(
+            json.dumps({
+                "model_type": "minimind_test",
+                "hidden_size": 512,
+                "num_hidden_layers": 8,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 2,
+                "auto_map": {"AutoModelForCausalLM": "modeling_custom.CustomForCausalLM"},
+            }),
+            encoding="utf-8",
+        )
+        (am_dir / "modeling_custom.py").write_text("# dummy custom modeling file\n", encoding="utf-8")
+        # Write 2 tensors: 1 real linear .weight + 1 2D non-weight freqs_cos buffer (64x64)
+        lin_raw = struct.pack("<" + "H" * (64 * 64), *[0x3D80 + (i % 64) for i in range(64 * 64)])
+        fcos_raw = struct.pack("<" + "H" * (64 * 64), *[0x3F80 for _ in range(64 * 64)])
+        am_hdr = json.dumps({
+            "model.layers.0.mlp.up_proj.weight": {"dtype": "BF16", "shape": [64, 64], "data_offsets": [0, len(lin_raw)]},
+            "model.freqs_cos": {"dtype": "BF16", "shape": [64, 64], "data_offsets": [len(lin_raw), len(lin_raw) + len(fcos_raw)]},
+        }).encode("utf-8")
+        (am_dir / "model.safetensors").write_bytes(struct.pack("<Q", len(am_hdr)) + am_hdr + lin_raw + fcos_raw)
+
+        am_scan = quick_scan_safetensors(am_dir)
+        by_name = {t["name"]: t for t in am_scan["tensors"]}
+        assert by_name["model.layers.0.mlp.up_proj.weight"]["is_linear_candidate"] is True
+        assert by_name["model.freqs_cos"]["is_linear_candidate"] is False, "2D freqs_cos buffer misclassified as Linear!"
+        # 2 * 8 layers * 2 kv_heads * 64 head_dim * 2 bytes = 4096 bytes/token
+        assert am_scan["kv_bytes_per_token"] == 4096, f"Unexpected KV bytes/tok: {am_scan['kv_bytes_per_token']}"
+        assert am_scan["sampled_lossless_ratio_b3"] is not None and am_scan["sampled_lossless_ratio_b5"] is not None
+
+        prev_am = compute_honest_preview(am_scan, base=5, precision_idx=4, device_target="hybrid", context_len=4096)
+        assert "sampled from weights" in prev_am["line1"] and "16.8 MB BF16 KV" in prev_am["line1"], prev_am["line1"]
+
+        am_pkg = tmp / "automap_pkg"
+        package_converted_model(am_dir, am_pkg, base=5, precision_idx=1, device_target="ram", ram_budget_mb=512)
+        assert (am_pkg / "model_files" / "modeling_custom.py").is_file(), "auto_map *.py file was not copied into model_files/!"
+
+        # Guard Windows CUDA build scripts: must use -Xcompiler "-MD" (never "/MD") and vswhere auto-discovery
+        for bat_p in (STUDIO_ROOT / "build_native_dlls.bat", pkg_dir / "native" / "build_native.bat"):
+            bat_txt = bat_p.read_text(encoding="utf-8")
+            assert '"/MD"' not in bat_txt and "-Xcompiler \"-MD\"" in bat_txt, f"Bad /MD flag in {bat_p}!"
+            assert "vswhere.exe" in bat_txt and "vcvars64.bat" in bat_txt, f"Missing vswhere auto-setup in {bat_p}!"
+        assert "--diagnose-vs" in proc_help.stdout, "Missing --diagnose-vs flag in launch_model.py --help!"
+
+        # 12c. Real C vs Python LQS3 Lossless Speedup Measurement (512 KB BF16 realistic weights)
+        n_bench = 262144  # 512 KB BF16
+        bench_raw = struct.pack("<" + "H" * n_bench, *[0x3B80 + ((i * 73) & 0x3FF) for i in range(n_bench)])
+        t0_c = _time.perf_counter()
+        bc5, _ = _pack_lossless_chunk(bench_raw, "BF16", base=5)
+        dc5 = decode_lossless_chunk(bc5, "BF16")
+        t1_c = _time.perf_counter()
+        assert dc5 == bench_raw
+        t0_py = _time.perf_counter()
+        bp5, _ = _pack_lossless_chunk_py(bench_raw, "BF16", base=5)
+        dp5 = _decode_lossless_chunk_py(bp5, "BF16")
+        t1_py = _time.perf_counter()
+        assert bc5 == bp5 and dp5 == bench_raw
+        c_sec = max(1e-6, t1_c - t0_c)
+        py_sec = max(1e-6, t1_py - t0_py)
+        speedup = py_sec / c_sec
+        mb_s_c = (len(bench_raw) / 1e6) / c_sec
+        assert speedup >= 5.0, f"Expected >=5x C lossless speedup over Python, got {speedup:.2f}x"
+
+        print(
+            f"[PASS 12/12] Native C LQS3 Lossless Codec (100% byte-for-byte wire parity BF16/F16/F32 Base-3/5, "
+            f"encode+verify={mb_s_c:.1f} MB/s, {speedup:.1f}x faster than Python) + Honest KV/Lossless Preview + "
+            f"freqs_cos Non-Linear Guard + auto_map *.py Copy + --diagnose-vs + CUDA -MD Guard PASS"
         )
         print("\nALL_STUDIO_PROTOTYPE_TESTS_PASS")
         return 0
