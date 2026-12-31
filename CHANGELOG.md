@@ -8,6 +8,7 @@
 - Quality, speed and energy measured against llama.cpp: see TEST_RESULTS.md. The tests to repeat it are `tests/test_quality.py` and `tests/test_energy.py`.
 - **Longer memory.** A talk now holds 8,192 word-pieces instead of about 1,900. Before, the program then forgot the whole talk at once. Now it keeps the beginning and the latest part, lets go of some of the middle, and says so.
 - **Quicker replies in long talks.** The model no longer rereads the whole talk for every new message.
+- **A note on "no multiplication".** Some newer compilers fold doublings and additions back into a multiply. On GitHub's build machines this happened in three routines, when working out places in memory, not in the weight math. The test caught it before release and the code now prevents it. The ready-built download was never affected. [Details](TEST_RESULTS.md#if-you-take-it-apart-and-find-a-multiply)
 - Files made with 1.0.0 still work.
 
 ## 1.0.0 (2026-12-31)

@@ -125,9 +125,18 @@ Later in a long talk (word-pieces a second at that point):
 ## 6. Is there really no multiplication?
 
 - **Processor engine:** the test takes the finished program apart and looks at every instruction in every routine that runs the model. No multiply or divide instruction was found. (`python tests/test_model.py math`)
-- **Graphics card engine:** it runs the whole model. The test looks at both the intermediate code and the real chip instructions: no multiplications of values. NVIDIA chips do some plain additions and moves with an instruction called IMAD (multiplying by one); the test checks that these are only that. (`python tests/test_card.py`)
+- **Graphics card engine:** it runs the whole model. The test looks at both the intermediate code and the real chip instructions: no multiplications of values. NVIDIA chips do some plain moves, additions and doublings with an instruction called IMAD; the test checks that these are only that. (`python tests/test_card.py`)
 
-Running is multiplication-free. Loading may multiply when working out where things are stored, and *making* Small and Tiny uses PyTorch and ordinary numbers.
+### If you take it apart and find a multiply
+
+Please read this first, because there are two known ways to see one.
+
+- **Your compiler may have put it there.** The source says "double and add". Some newer compilers recognize the pattern and quietly fold it back into one multiply instruction. Before 1.1.0 was released, this happened on GitHub's build machines, on Windows and Linux, in three routines (`run`, `do_strips`, `lead_tail`). In all three it was in working out *where in memory* something is, not in the math on the weights. Our test caught it, the code now blocks the folding there, and the test passes on both.
+- **On NVIDIA cards, look at the whole instruction, not only the name.** IMAD is also used for moves, additions and doublings, as described above.
+
+The ready-built 1.1.0 download never had this problem: its engine was built with a different compiler and passes the test. If you build it yourself, run `python tests/test_model.py math` (it needs `objdump`, which comes with gcc). If it reports a multiply, please [open an issue](https://github.com/drogongod/LosslessQuinaryStudio-Prototype/issues) with your compiler's name and version. The answers would still be right; the instruction would not be ours, and we want to block it.
+
+**What the claim covers:** the engine while it runs a model. Loading may multiply when working out where things are stored, and *making* Small and Tiny uses PyTorch and ordinary numbers.
 
 ## 7. Does it work on other computers?
 

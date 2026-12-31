@@ -98,6 +98,8 @@ Ordinary compression does badly on model weights, and memory that has to be unpa
 3. The blocks can be read independently, so every thread of a processor or graphics card can use them directly, in the compressed form.
 4. The math is done the ancient Egyptian way: prepare a small table, then look up, double and add. There is no multiplication, on purpose.
 
+> **Building it yourself?** Some newer compilers fold "double and add" back into a multiply. The code blocks the cases we know of, and a test checks for it. [If you find a multiply, read this](TEST_RESULTS.md#if-you-take-it-apart-and-find-a-multiply).
+
 The result is about 10.8 bits a weight. The information in 16-bit weights has a floor near 10.5 bits, so there is little left to gain without losing something.
 
 **Small and Tiny** do lose something, in the same math: a weight becomes two ternary digits (-4 to 4) or one base-5 digit (-2 to 2), and three ternary or two base-5 digits share one look-up. Two things keep the model coherent. Whatever a weight loses in the rounding *spills over* to the weights after it, so the errors cancel where it matters. And to know where it matters, the converter lets the model read 72 ordinary chats first.
