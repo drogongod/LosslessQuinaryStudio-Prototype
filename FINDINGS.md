@@ -195,7 +195,7 @@ What the bigger model shook out: conversion now goes part by part, so a model la
 - **What limits it:** the weight math reads 280 GB/s on a large table. Each hand-over to the card costs about 0.07 to 0.1 ms, and a word needs four per layer. Norms and attention still run on the processor.
 - **The order of the codes matters.** In the file's order the card reached only 100 GB/s, because threads kept counting bits to find their own. Giving each row its own stream of shift bits (same codes, about the same size, rearranged while loading) made it 2.7 times faster. Sharing columns between neighbouring teams made almost no difference.
 - **Compilers "correct" Egyptian math too.** The card compiler turned repeated adding into multiplies; the test caught it in the compiled code and the source now prevents it. The chip reaches its plain adder and shifter through an instruction *named* IMAD; the test checks that each of those is only a move, an add or a doubling.
-- `OMP_NUM_THREADS=1` on the machine had also slowed packing and checking to one core. The C code now asks for all cores itself.
+- `OMP_NUM_THREADS=1` on the machine had also slowed packing and checking to one core. The C code now asks for all cores itself. Converting a 23.92 GB Gemma went from 5 min 22 s to 1 min 11 s.
 - One block of card memory for all tables instead of one each saved about 0.3 GB on Gemma: the driver rounds every piece up to 2 MB.
 
 Not measured: energy, other cards, and speed against the original in ordinary math on the same card.
