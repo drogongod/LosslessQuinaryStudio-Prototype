@@ -63,7 +63,7 @@ sh install.sh
 ```
 Processor only for now.
 
-Making Small and Tiny also needs PyTorch: `.venv/bin/python -m pip install torch`. This was not tested on Linux.
+Making Small and Tiny also needs PyTorch: `.venv/bin/python -m pip install torch`. On Linux this was tested with tiny made-up models only.
 
 </details>
 

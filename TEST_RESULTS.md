@@ -133,13 +133,13 @@ Running is multiplication-free. Loading may multiply when working out where thin
 
 Every change is built, installed and tested on two clean GitHub machines, one Windows and one Linux: [see the runs](https://github.com/drogongod/LosslessQuinaryStudio-Prototype/actions). They have no graphics card, so this covers the processor engine. A tiny made-up model gives **exactly the same whole numbers** there as on the author's laptop, and a tiny made-up Gemma 4 agrees with the standard Transformers library.
 
-For 1.1 these runs have not been done yet. The new small format was built with gcc 13 on Linux and gives the same whole numbers there as on Windows (made-up tables, not a whole model).
+For 1.1 this was repeated on clean Windows and Linux machines, and both also made Small and Tiny versions of tiny made-up models and compared them. Newer compilers there folded a few additions back into multiplies; the test caught it and the code now prevents it.
 
 ## 8. What has not been tested
 
 - How well the models follow very long talks beyond simple recall, or standard benchmark suites such as MMLU.
 - Energy at the wall socket, and on any other computer.
-- **Add Small and Tiny.bat** on a clean computer, and making Small and Tiny on Linux (GitHub's test machines have no PyTorch and skip that test). The converter itself was tested with PyTorch 2.5.1 on Windows.
+- **Add Small and Tiny.bat** on a clean computer, and making Small and Tiny from a real model on Linux. The converter itself was tested with PyTorch 2.5.1 on Windows.
 - Knowledge, reasoning and coding tests for Small and Tiny.
 - AMD or Intel graphics cards (not supported), and NVIDIA cards other than the one above.
 - Models other than Qwen3-1.7B and Gemma 4 12B. Other plain Qwen3 sizes should work; please report what you find.
