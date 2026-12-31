@@ -1,9 +1,9 @@
 # Copyright (c) Jonathan David Wint. PolyForm Noncommercial 1.0.0; commercial use needs a paid license (see LICENSE).
 """Drives the real Studio window: refuses bad choices, cancels a conversion, converts, then holds the same talk on each engine.
-Usage: test_window.py ORIGINAL_FOLDER NEW_FOLDER   (if NEW_FOLDER already holds a converted model, only the chat is tested)"""
+Usage: test_window.py ORIGINAL_FOLDER NEW_FOLDER [small|tiny]   (if NEW_FOLDER already holds a converted model, only the chat is tested)"""
 import _here
 import os,sys,time,tkinter as tk,studio as S
-r=tk.Tk(); r.geometry('900x640'); t=S.Studio(r); bad=[]; said={}; src,dst=map(os.path.abspath,sys.argv[1:3])
+r=tk.Tk(); r.geometry('900x640'); t=S.Studio(r); bad=[]; said={}; src,dst=map(os.path.abspath,sys.argv[1:3]); kind=(sys.argv[3:]+['convert'])[0]; t.kind.set(kind); t._kind_changed()
 text=lambda box:box.get('1.0',tk.END)
 def wait(name,f,s):
     e=time.time()+s
@@ -16,7 +16,7 @@ t.toggle(); wait('explains a missing model',lambda:'no model.egypt5' in text(t.t
 if not os.path.exists(dst+'/model.egypt5'):
     half=dst+'/model.egypt5.part'; t.target.set(dst); clear(L); t.convert(); wait('conversion starts',lambda:os.path.exists(half) and t.progress['value']>1,60); t.stop_convert()
     wait('cancel stops it and cleans up',lambda:'Cancelled' in text(L) and not t.job and not os.path.exists(half),20)
-    a=time.time(); t.convert(); wait('converts after the cancel',lambda:'Every weight matches' in text(L) and not t.job,900); print(f'    {time.time()-a:.0f}s'); print(text(L).strip())
+    a=time.time(); t.convert(); wait('converts after the cancel',lambda:('Every weight matches' if kind=='convert' else 'This copy is lossy') in text(L) and not t.job,900); print(f'    {time.time()-a:.0f}s'); print(text(L).strip())
     wait('offers the new model for chat',lambda:t.model.get()==dst,2)
 t.model.set(dst); done=lambda n:text(t.talk).count('a second)')>=n and str(t.send_button['state'])=='normal'
 for w,n in (('--cpu','processor'),('--card','graphics card'))[:1+S.built('egypt_card')]:

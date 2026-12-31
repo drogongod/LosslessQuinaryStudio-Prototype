@@ -2,7 +2,7 @@
 """Runs Qwen3- and Gemma-4-type BF16 models entirely in Egyptian whole-number math (egypt_model.c).
 Python here only loads files, hands over whole numbers and prints words; it does no model math."""
 import os,sys,glob,json,time,shutil,hashlib,ctypes as C,numpy as np
-VERSION='1.0.0'
+VERSION='1.1.0'
 THREADS=min(24,os.cpu_count() or 1); HERE=os.path.dirname(os.path.abspath(__file__)); EXT='.dll' if os.name=='nt' else '.so'
 def usable():
     """Why the engine can not start on this computer, or nothing if it can."""
@@ -172,6 +172,10 @@ class Egypt:
         """Bytes the card needs besides the tables to run the whole model (card_model_room, rounded up)."""
         c=D['c']; big=max(c['hidden_size'],c['intermediate_size'])+8192
         return sum((min(w or maxlen,maxlen)+31)//32*32*kv*(4*d+4)+512 for kv,d,_,w in D['layers'])+big*80+c['num_attention_heads']*(maxlen+32)*8+c['vocab_size']*9+(len(D['layers'])*7+1)*(c['hidden_size']+1024)*12+2**22
+    def digits(s):
+        """How the weights are stored, in words."""
+        few={(d,n) for x,(d,n,_,_) in (s.head.get('small') or {}).items() if 'embed' not in x and 'lm_head' not in x}
+        return 'lossless, every bit of the original in base 5' if not few else 'lossy: '+', '.join(f"{'one' if n==1 else 'two'} {'ternary' if d==3 else 'base-5'} digit{'s' if n>1 else ''} a weight" for d,n in sorted(few))
     def where(s):
         """Where the weights are, in words."""
         if not s.card: return 'Runs on the processor.'
@@ -181,6 +185,12 @@ class Egypt:
         if s.m: L.egypt_whole(None,None,None); L.egypt_stop(C.byref(s.m)); s.m=None
         if s.card: s.card.close()
     def reset(s): L.egypt_reset(C.byref(s.m))
+    def next(s,w,never=()):
+        """One word in, the likeliest next word out. never: words that must not come out (picture and sound markers)."""
+        n=L.egypt_next(C.byref(s.m),int(w),P(p(s.out)))
+        if n<0: raise RuntimeError('out of room' if s.m.pos>=s.m.maxlen else 'the graphics card stopped working: '+(s.card.L.card_error().decode() if s.card else ''))
+        if n in never: L.egypt_back(C.byref(s.m)); g=s.step(w); g[list(never)]=-2**62; n=int(g.argmax())      # rare: look at all the scores of the same word again
+        return n
     def step(s,w,scores=True):
         e=L.egypt_step(C.byref(s.m),int(w),P(p(s.out)) if scores else None)
         if e: raise RuntimeError('out of room' if e==1 else 'the graphics card stopped working: '+s.card.L.card_error().decode())
@@ -190,8 +200,7 @@ class Egypt:
         for i in ids[:-1]: s.step(i,False)
         w=ids[-1]
         for _ in range(n):
-            w=L.egypt_next(C.byref(s.m),int(w),P(p(s.out)))
-            if w<0: raise RuntimeError('out of room, or the graphics card stopped working')
+            w=s.next(w)
             if w in stop: return
             yield w
 def launchers(folder):
@@ -205,9 +214,9 @@ def open_safetensors(path):
     m=np.memmap(path,np.uint8,'r')
     return {k:(v['dtype'],v['shape'],m[8+n+v['data_offsets'][0]:8+n+v['data_offsets'][1]]) for k,v in h.items() if k!='__metadata__'}
 
-def convert(src,dst,log=print):
-    """Lossless: every number is unpacked again from the finished file and compared with the original before this says it worked.
-    Works part by part, so a model larger than the free memory can be converted. Parts the engine does not run (pictures, sound) are kept exactly too."""
+def examine(src,dst,share=.8):
+    """Everything that can be refused is refused here, before the long work starts. share = size of the result against the original, at most.
+    -> both folders, the unfinished file's name, the design, tables, norms, name -> part, and parts the engine does not run"""
     src=os.path.abspath(src); dst=os.path.abspath(dst); half=dst+'/'+NAME+'.part'
     if not os.path.isdir(src): raise SystemExit('there is no such folder: '+src)
     if os.path.exists(src+'/'+NAME): raise SystemExit('that model is already converted')
@@ -235,14 +244,22 @@ def convert(src,dst,log=print):
     other=[n for n,(kind,_,_) in names.items() if kind!='BF16']
     if other: raise SystemExit(f'{other[0]} is stored as {names[other[0]][0]}; this engine takes BF16 weights only.')
     size=sum(os.path.getsize(f) for f in files); os.makedirs(dst,exist_ok=True); free=shutil.disk_usage(dst).free
-    if free<size*.8: raise SystemExit(f'not enough disk space: about {size*.8/1e9:.0f} GB is needed and {free/1e9:.0f} GB is free')
+    if free<size*share: raise SystemExit(f'not enough disk space: about {size*share/1e9:.0f} GB is needed and {free/1e9:.0f} GB is free')
+    return src,dst,half,D,T,N,names,spare
+def finish(src,dst):
+    """Copy the settings and the words next to the finished model, and add the launchers."""
+    for f in os.listdir(src):
+        if os.path.isfile(src+'/'+f) and (f.endswith(('.json','.jinja','.model','.txt')) or f.upper().startswith(('LICENSE','NOTICE'))) and not f.endswith('.index.json') and f!='MANIFEST.json': shutil.copy2(src+'/'+f,dst)
+    launchers(dst); return os.path.getsize(dst+'/'+NAME)
+def convert(src,dst,log=print):
+    """Lossless: every number is unpacked again from the finished file and compared with the original before this says it worked.
+    Works part by part, so a model larger than the free memory can be converted. Parts the engine does not run (pictures, sound) are kept exactly too."""
+    src,dst,half,D,T,N,names,spare=examine(src,dst); size=sum(os.path.getsize(f) for f in glob.glob(glob.escape(src)+'/*.safetensors'))
     try: write(names,T,spare,half,log); log('Checking every number against the original...'); check(half); os.replace(half,dst+'/'+NAME)
     except BaseException:                                                        # stopped or failed: leave nothing half-made behind
         if os.path.exists(half): os.remove(half)
         raise
-    for f in os.listdir(src):
-        if os.path.isfile(src+'/'+f) and (f.endswith(('.json','.jinja','.model','.txt')) or f.upper().startswith(('LICENSE','NOTICE'))) and not f.endswith('.index.json'): shutil.copy2(src+'/'+f,dst)
-    launchers(dst); b=os.path.getsize(dst+'/'+NAME)
+    b=finish(src,dst)
     log(f'Done. {size/1e9:.2f} GB became {b/1e9:.2f} GB ({b/size*100:.0f}%). Every weight matches the original exactly.'); return b
 
 def write(names,T,spare,path,log):
@@ -284,6 +301,7 @@ def check(path):
 if __name__=='__main__':
     sys.stdout.reconfigure(encoding='utf-8',errors='replace')
     if len(sys.argv)==4 and sys.argv[1]=='convert': convert(sys.argv[2],sys.argv[3])
+    elif len(sys.argv)==4 and sys.argv[1] in ('small','tiny'): import egypt_shrink; egypt_shrink.shrink(sys.argv[2],sys.argv[3],sys.argv[1])
     elif len(sys.argv)==3 and sys.argv[1]=='check': print('PASS',check(sys.argv[2]+'/'+NAME),'parts are intact, bit for bit')
     elif len(sys.argv)==3 and sys.argv[1]=='launchers': launchers(sys.argv[2]); print('ok')
-    else: print('egypt_model.py convert MODEL_FOLDER NEW_FOLDER   losslessly convert a Qwen3 or Gemma 4 model\negypt_model.py check FOLDER                  check that a converted model is intact\negypt_model.py launchers FOLDER              write double-click chat files into its folder (Windows)')
+    else: print('egypt_model.py convert MODEL_FOLDER NEW_FOLDER   losslessly convert a Qwen3 or Gemma 4 model\negypt_model.py small MODEL_FOLDER NEW_FOLDER     lossy, two ternary digits a weight (needs PyTorch)\negypt_model.py tiny MODEL_FOLDER NEW_FOLDER      lossy, one base-5 digit a weight (needs PyTorch)\negypt_model.py check FOLDER                  check that a converted model is intact\negypt_model.py launchers FOLDER              write double-click chat files into its folder (Windows)')

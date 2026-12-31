@@ -267,3 +267,13 @@ Done 2026-12-31: the whole model in tables and doubling, and lossless running fr
 - Result at word 2,000: 8.7 to 27.4 a second on the card, 6.4 to 10.8 on the processor. MEASURED
 - Over 2,000 word-pieces Qwen3-1.7B agrees with its 32-bit original on 99.50% of next words (16-bit original: 98.55%), score difference 0.281% (1.250%). MEASURED
 - Speed trap: Windows parks background programs on slow cores. The original model measured without the full-speed setting looked about half as fast as it is. Give both sides the same setting. MEASURED
+
+## Few digits, and the whole model on the card (2026-12-31)
+
+- One ternary digit a weight without training is unusable: plain rounding of Qwen3-1.7B gives a perplexity of 872,415, with spillover 114 (original 17). One base-5 digit 21, two ternary digits 18.5. MEASURED
+- Spillover to the weights after it, steered by which inputs move together, is what makes few digits work. This is the method known as GPTQ. MEASURED
+- Three ternary digits (27) or two base-5 digits (25) fit a 5-bit cell: 4 bits choose a prepared sum, 1 bit is the sign. MEASURED
+- Moving norms, attention and curves to the card took Small 12B from about 12 to 41 word-pieces a second and from 11.2 to 4.1 joules each. Most of the loss had been the two chips waiting for each other. MEASURED
+- A processor that spins while it waits costs real energy. Sleeping instead raised lossless 12B from 10.1 to 10.6 a second and lowered it from 21.6 to 19.5 J. MEASURED
+- Skipping most of the word table with a rough table and a proven error limit does not work: the winning scores are too close to the noise. MEASURED
+- Importance tuning matters as much as the format: GGUF Q2_K went from 31% to 70% same next word with it. Compare with tuned files only. MEASURED

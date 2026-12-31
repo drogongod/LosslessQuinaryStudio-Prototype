@@ -243,6 +243,8 @@ EXPORT int egypt_start(Model *m) {
     m->work = _mm_malloc(big << 7, 32); return !(m->kc && m->vc && m->ke && m->ve && m->work);
 }
 EXPORT void egypt_reset(Model *m) { m->pos = 0; memset(m->angle, 0, 512 * 8); }
+/* Take the last word back, so it can be asked again. */
+EXPORT void egypt_back(Model *m) { if (m->pos > 0) { m->pos--; for (int i = 0; i < 512; i++) m->angle[i] = (i64)((uint64_t)m->angle[i] - m->step[i]); } }
 EXPORT void egypt_stop(Model *m) { free(m->curve); free(m->angle); free(m->step); free(m->kc); free(m->vc); free(m->ke); free(m->ve); _mm_free(m->work); }
 
 static int rope(i64 *v, const i64 *c, const i64 *s, int h, i64 *t) {              /* returns halvings done */

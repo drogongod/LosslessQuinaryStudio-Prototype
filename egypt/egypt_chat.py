@@ -13,7 +13,7 @@ def main():
     if not a: raise SystemExit('Usage: egypt_chat.py CONVERTED_FOLDER [threads] [--card]')
     try: from transformers import AutoTokenizer
     except ImportError: raise SystemExit('The "transformers" package is missing. Run Install.bat (Windows) or install.sh (Linux) first.')
-    F=a[0]; m=E.Egypt(F,maxlen=2048,threads=int(a[1]) if len(a)>1 else E.THREADS,card=card); tok=AutoTokenizer.from_pretrained(F); put('ready',f'Ready. {m.weights/1e9:.2f} billion weights, {m.bytes/1e9:.2f} GB, base-5 whole-number math only. {m.where()}')
+    F=a[0]; m=E.Egypt(F,maxlen=2048,threads=int(a[1]) if len(a)>1 else E.THREADS,card=card); tok=AutoTokenizer.from_pretrained(F); put('ready',f'Ready. {m.weights/1e9:.2f} billion weights, {m.bytes/1e9:.2f} GB, {m.digits()}. Whole-number math only. {m.where()}')
     load=lambda f: json.load(open(F+'/'+f,encoding='utf-8')) if os.path.exists(F+'/'+f) else {}
     cfg=load('config.json'); more=load('generation_config.json').get('eos_token_id') or []; more=[more] if isinstance(more,int) else more
     quiet=[v for k,v in cfg.items() if isinstance(v,int) and k.split('_')[0] in ('image','audio','video','boi','eoi','boa','eoa')]      # picture and sound markers: this engine only does text
@@ -34,8 +34,8 @@ def main():
         if ids[:len(fed)]!=fed or len(fed)>=len(ids): m.reset(); fed=[]          # carry on where we were if nothing changed
         for i in ids[len(fed):-1]: m.step(i,False)
         fed=ids[:-1]; w=ids[-1]; out=[]; shown=''; t=time.time()
-        while m.m.pos<2048 and len(out)<(60 if base else 400):
-            w0=w; g=m.step(w); g[quiet]=-2**62; w=int(g.argmax()); fed.append(w0)
+        while m.m.pos<2048 and len(out)<(60 if base else 1200):
+            w0=w; w=m.next(w,quiet); fed.append(w0)
             if w in stop: break
             out.append(w); s=tok.decode(out)
             if not s.endswith('\ufffd'): put('text',s[len(shown):]); shown=s

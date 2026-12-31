@@ -18,10 +18,10 @@ jobs:
         run: Install.bat < nul
       - name: Engine checks, without PyTorch
         shell: cmd
-        run: .venv\Scripts\python -X utf8 tests\test_tight.py && .venv\Scripts\python -X utf8 tests\test_model.py math
+        run: .venv\Scripts\python -X utf8 tests\test_tight.py && .venv\Scripts\python -X utf8 tests\test_model.py math && .venv\Scripts\python -X utf8 tests\test_digits.py
       - name: Compare with the standard library
         shell: cmd
-        run: .venv\Scripts\python -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu && .venv\Scripts\python -X utf8 tests\test_small.py
+        run: .venv\Scripts\python -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu && .venv\Scripts\python -X utf8 tests\test_small.py && .venv\Scripts\python -X utf8 tests\test_shrink.py
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -30,8 +30,8 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: '3.10'}
       - run: sh install.sh
-      - run: .venv/bin/python tests/test_tight.py && .venv/bin/python tests/test_model.py math
-      - run: .venv/bin/python -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu && .venv/bin/python tests/test_small.py
+      - run: .venv/bin/python tests/test_tight.py && .venv/bin/python tests/test_model.py math && .venv/bin/python tests/test_digits.py
+      - run: .venv/bin/python -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu && .venv/bin/python tests/test_small.py && .venv/bin/python tests/test_shrink.py
   release:                 # the published zip itself, installed the way a user does; started by hand
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest

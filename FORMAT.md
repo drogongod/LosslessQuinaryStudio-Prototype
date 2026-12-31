@@ -1,4 +1,6 @@
-# The .egypt5 format, version EGYPT5_EXACT_2
+# The .egypt5 format
+
+There are two kinds: **EGYPT5_EXACT_2** (lossless, below) and **EGYPT_SMALL_1** (Small and Tiny, lossy, [at the end](#the-small-kind-egypt_small_1)). The file around the tables is the same.
 
 For anyone who wants to read these files in another program. The reference is `egypt/egypt5t.c` (packing and unpacking) and `egypt/egypt_model.py` (the file around it). The code is free for noncommercial use only; to use it in software under another license, see [COMMERCIAL.md](COMMERCIAL.md).
 
@@ -16,7 +18,7 @@ The header:
 
 | Name | Meaning |
 |---|---|
-| `kind` | `"EGYPT5_EXACT_2"` |
+| `kind` | `"EGYPT5_EXACT_2"` or `"EGYPT_SMALL_1"` |
 | `bytes` | length of the data |
 | `shapes` | part name -> `[rows, columns, padded columns]` for tables, or the plain shape for parts kept raw |
 | `parts` | `"part name\|array"` -> `[number type, shape, offset in the data]`; every array starts at a multiple of 64 |
@@ -76,3 +78,24 @@ Padding weights are written as +1.0 at `off` 1 and are ignored.
 ## Checking a reader
 
 Unpack every table, take the SHA-256 of the BF16 bytes row by row, and compare with `sha256`. If all match, the reader is right.
+
+(That is for the lossless kind. In the small kind `sha256` is of the stored arrays, because the original bits are gone.)
+
+## The small kind: EGYPT_SMALL_1
+
+Reference: `egypt/egypt_small.c`. Each table is one array, `small`. The header has one more entry, `small`: table name -> `[digits, planes, group width, low]`.
+
+| Setting | digits | planes | Values of a weight | Group width | Bits a weight |
+|---|---|---|---|---|---|
+| Tiny | 5 | 1 | -2 to 2 | 64 | 2.63 |
+| Small | 3 | 2 | -4 to 4 | 96 | 3.42 |
+| Word table of both | 5 | 2 | -12 to 12 | 64 | 5.13 |
+| (one ternary digit, not offered) | 3 | 1 | -1 to 1 | 96 | 1.75 |
+
+- **Strip:** 32 rows. **Group:** 96 (ternary) or 64 (base 5) columns of a strip. Groups follow each other along the strip, then come the next strip's. Missing rows and columns are zero.
+- **Group layout:** 32 scale bytes, one for each row, then 32 cells of 20 bytes for each plane. With two planes the cells alternate: cell 0 plane 0, cell 0 plane 1, cell 1 plane 0, and so on.
+- **Cell:** three neighbouring ternary digits as `v = a + 3b + 9c`, or two base-5 digits as `v = a + 5b`, digits balanced around zero, `a` the leftmost column. The size of `v` is 4 bits: row `r` in byte `r mod 16`, low half for rows 0 to 15 and high half for rows 16 to 31. Bytes 16 to 19 are the signs, bit `r` for row `r`, 1 = minus.
+- **Two planes:** the second plane's digit counts 3 times (ternary) or 5 times (base 5).
+- **Scale byte:** high half `u`, low half `f`. The weight is `value x (16 + f) x 2^(u + low - 4)`.
+
+All of it can be read with one small table of 14 prepared sums for each cell.

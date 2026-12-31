@@ -1,5 +1,5 @@
 # Copyright (c) Jonathan David Wint. PolyForm Noncommercial 1.0.0; commercial use needs a paid license (see LICENSE).
-"""LosslessQuinaryStudio: the window. Convert a model losslessly to base 5, then chat with it on the processor or an NVIDIA card.
+"""LosslessQuinaryStudio: the window. Convert a model (lossless, or lossy and small), then chat with it on the processor or an NVIDIA card.
 
 The heavy work runs in separate programs (egypt/egypt_model.py and egypt/egypt_chat.py), so the window never freezes
 and a problem there can not take the window down."""
@@ -18,24 +18,33 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(ROOT, 'egypt')
 EXT = '.dll' if os.name == 'nt' else '.so'
 QUIET = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 HOME = 'https://github.com/drogongod/LosslessQuinaryStudio-Prototype'
 ABOUT = f'''LosslessQuinaryStudio {VERSION}
 Copyright (c) Jonathan David Wint
 
 What it does
-Stores a language model's weights in base 5 without changing a single bit, and runs the model straight from that smaller file, on an ordinary processor or on an NVIDIA graphics card.
+Makes a smaller copy of a language model and runs it straight from that copy, on an ordinary processor or on an NVIDIA graphics card, with no multiplication. You choose how small:
+   Lossless: every bit of the original is kept, in base 5. The free lunch.
+   Small: LOSSY. Two ternary digits for each weight, about a fifth of the size. Fast, and still close to the original.
+   Tiny: LOSSY. One base-5 digit for each weight. The smallest and fastest, and it makes more mistakes.
 
 What it is not
 The .egypt5 files it makes are a new format. They do NOT open in llama.cpp, Ollama, LM Studio, vLLM or Transformers. Only this program runs them today. The format is described in FORMAT.md.
 
-It is also not quantization. A 4-bit model is smaller and faster because it throws detail away. This keeps every bit.
+Lossless is also not quantization: it keeps every bit. Small and Tiny ARE quantization, and we say so: most of each weight is rounded away. The measured differences are in TEST_RESULTS.md.
 
 License
 Free for personal, study, research and other noncommercial use (PolyForm Noncommercial 1.0.0).
 Using it to make money needs a paid license from the author: see COMMERCIAL.md.
 Models keep their own licenses.
 '''
+
+
+KINDS = (   # command, name, what it means
+    ('convert', 'Lossless', 'the free lunch: every weight kept exactly, about 57 to 68% of the size'),
+    ('small', 'Small', 'lossy: about a fifth of the size, much faster, close to the original'),
+    ('tiny', 'Tiny', 'lossy: the smallest and fastest, makes more mistakes'))
 
 
 def built(name):
@@ -49,6 +58,7 @@ class Studio:
         self.job = None                    # running conversion
         self.chat = None                   # running chat program
         self.source, self.target, self.model = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.kind = tk.StringVar(value='convert')
         self.where = tk.StringVar(value='--card' if built('egypt_card') else '--cpu')
         self.tabs = ttk.Notebook(root)
         self.tabs.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
@@ -78,22 +88,29 @@ class Studio:
 
     def _build_convert(self, page):
         page.columnconfigure(1, weight=1)
-        page.rowconfigure(5, weight=1)
-        ttk.Label(page, text='Make a smaller copy of a model with every weight kept exactly. The original is only read, never changed.').grid(row=0, column=0, columnspan=3, sticky=tk.W, pady=(0, 8))
+        page.rowconfigure(6, weight=1)
+        ttk.Label(page, text='Make a smaller copy of a model. The original is only read, never changed.').grid(row=0, column=0, columnspan=3, sticky=tk.W, pady=(0, 8))
         self._folder_row(page, 1, 'Original model folder', self.source)
         self._folder_row(page, 2, 'New empty folder', self.target)
-        ttk.Label(page, foreground='#555', text='Works with Qwen3 and Gemma 4 models in .safetensors format, stored as BF16 (the usual download). '
-                  'Not GGUF. The copy is about 57 to 68% of the size.', wraplength=820).grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=6)
+        ttk.Label(page, foreground='#555', text='Works with Qwen3 and Gemma 4 models in .safetensors format, stored as BF16 (the usual download). Not GGUF. '
+                  'Small and Tiny also need PyTorch (run "Add Small and Tiny.bat" once) and, for large models, an NVIDIA card.', wraplength=820).grid(row=4, column=0, columnspan=3, sticky=tk.W, pady=6)
+        kinds = ttk.Frame(page)
+        kinds.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(6, 0))
+        for i, (value, name, meaning) in enumerate(KINDS):
+            ttk.Radiobutton(kinds, text=name, variable=self.kind, value=value, command=self._kind_changed).grid(row=i, column=0, sticky=tk.W, padx=(0, 10))
+            ttk.Label(kinds, text=meaning, foreground='#555').grid(row=i, column=1, sticky=tk.W)
         row = ttk.Frame(page)
-        row.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=(0, 8))
+        row.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(0, 8))
         self.go = ttk.Button(row, text='Convert and check every weight', command=self.convert)
         self.go.pack(side=tk.LEFT)
         self.cancel = ttk.Button(row, text='Cancel', command=self.stop_convert, state=tk.DISABLED)
         self.cancel.pack(side=tk.LEFT, padx=6)
         self.progress = ttk.Progressbar(row, maximum=100)
         self.progress.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
+        self.left = ttk.Label(row, foreground='#555')
+        self.left.pack(side=tk.LEFT, padx=(6, 0))
         frame, self.convert_log = self._text(page)
-        frame.grid(row=5, column=0, columnspan=3, sticky=tk.NSEW)
+        frame.grid(row=6, column=0, columnspan=3, sticky=tk.NSEW)
 
     def _build_chat(self, page):
         page.columnconfigure(1, weight=1)
@@ -163,6 +180,9 @@ class Studio:
         return program
 
     # ---------- converting ----------
+    def _kind_changed(self):
+        self.go.config(text='Convert and check every weight' if self.kind.get() == 'convert' else 'Make the lossy copy')
+
     def convert(self):
         if self.job or not self._engine_ready(self.convert_log):
             return
@@ -176,7 +196,7 @@ class Studio:
         self.job_target = target
         self.job_half = os.path.join(target, 'model.egypt5.part')
         self.job_cancelled = False
-        self.job = self._start('convert', os.path.join(ENGINE, 'egypt_model.py'), 'convert', source, target)
+        self.job = self._start('convert', os.path.join(ENGINE, 'egypt_model.py'), self.kind.get(), source, target)
 
     def stop_convert(self):
         if self.job:
@@ -198,14 +218,16 @@ class Studio:
             self.put(self.convert_log, 'Ready to use: open the Chat tab and press Load.\n')
         if why or self.job_cancelled:
             self.progress['value'] = 0
+        self.left.config(text='')
         self.job = None
         self.go.config(state=tk.NORMAL)
         self.cancel.config(state=tk.DISABLED)
 
     def _convert_line(self, line):
-        part = re.match(r'\s*(\d+) of (\d+) parts$', line)
+        part = re.match(r'\s*(\d+) of (\d+) parts(?:, (.*))?$', line)
         if part:
             self.progress['value'] = 90 * int(part[1]) / int(part[2])
+            self.left.config(text=part[3] or '')
         else:
             if line.startswith('Checking'):
                 self.progress['value'] = 92

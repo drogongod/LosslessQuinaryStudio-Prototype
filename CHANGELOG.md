@@ -1,5 +1,13 @@
 # Changes
 
+## 1.1.0 (not released yet)
+- Two new lossy sizes next to Lossless: **Small** (two ternary digits a weight, about a fifth of the size) and **Tiny** (one base-5 digit). Choose them in the Convert tab. Making them needs PyTorch, running them does not.
+- The whole model now runs on the graphics card, not only the weight tables: Qwen3-1.7B lossless from about 38 to about 71 word-pieces a second, Gemma 4 12B from about 7 to 10.6. The answers are the same whole numbers as before.
+- All 48 layers of the lossless Gemma 4 12B fit on a 16 GB card.
+- The processor sleeps while the card works, instead of burning energy waiting.
+- Quality, speed and energy measured against llama.cpp: see TEST_RESULTS.md. The tests to repeat it are `tests/test_quality.py` and `tests/test_energy.py`.
+- Files made with 1.0.0 still work.
+
 ## 1.0.0 (2026-12-31)
 First clean release.
 - The exact base-5 engine is now the product, with its own window: Convert, Chat, About.

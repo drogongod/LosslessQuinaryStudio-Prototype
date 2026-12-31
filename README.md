@@ -1,6 +1,6 @@
 # LosslessQuinaryStudio
 
-**Shrinks a language model to about two thirds of its size without changing a single bit, and runs it straight from the small file.** On an ordinary processor or an NVIDIA graphics card, with no multiplication in the weight math.
+**Makes language models smaller and runs them straight from the small file, with no multiplication.** You choose: *Lossless* keeps every bit at about two thirds of the size. *Small* and *Tiny* are lossy, about a fifth of the size, and much faster. On an ordinary processor or an NVIDIA graphics card.
 
 By Jonathan David Wint. Free for noncommercial use; [making money with it needs a paid license](COMMERCIAL.md).
 
@@ -10,26 +10,37 @@ By Jonathan David Wint. Free for noncommercial use; [making money with it needs 
 
 > ### Please read this first
 > - **This does not work with llama.cpp, Ollama, LM Studio, vLLM or Transformers.** The `.egypt5` files are a new format, and today only this program runs them. If you want to add support somewhere else, the format is written down in [FORMAT.md](FORMAT.md).
-> - **This is not quantization.** A 4-bit GGUF is smaller and faster than this, because it throws most of each weight away. Here every bit comes back.
-> - **It is young.** Version 1.0. The speeds and the graphics card come from one laptop and two models; clean Windows and Linux machines test the processor engine on every change. Bug reports are welcome.
+> - **Lossless is not quantization; Small and Tiny are.** Lossless gives every bit back. Small and Tiny round most of each weight away, and the table below shows what that costs.
+> - **It is not the fastest engine.** On the same card, llama.cpp runs its small files faster and with a little less energy than this runs Small. The table says by how much.
+> - **It is young.** Version 1.1. The speeds and the graphics card come from one laptop and two models; clean Windows and Linux machines test the processor engine on every change. Bug reports are welcome.
 
 ## What you get
 
-**Lossless: the free lunch.** 🥪 A smaller file, and every bit still there.
+One model, three sizes. This is Gemma 4 12B, uncensored (`spellbreak/gemma-4-12B-it-uncensored`), on one laptop with a 16 GB RTX 4090, next to the usual GGUF files in llama.cpp:
 
-| Model, nothing rounded | Original | Converted, and it runs like that | Graphics card | Processor |
+| Gemma 4 12B | Size | Same next word as the original | Word-pieces a second | Energy for each |
 |---|---|---|---|---|
-| Qwen3-1.7B | 4.06 GB | **2.32 GB** (57%) | 27 to 38 a second | 11 to 12.5 a second |
-| Gemma 4 12B | 23.92 GB | **16.10 GB** (67%) | 5 to 7 a second, together with the processor | about 1.9 a second |
+| Original, llama.cpp, card + processor | 23.9 GB | | 6.4 | 20.7 J |
+| **Lossless: the free lunch** 🥪 | **16.1 GB** | **every weight identical** | **10.6** | 19.5 J |
+| GGUF Q4_K_M | 7.4 GB | 85.4% | 59 | 3.5 J |
+| GGUF Q3_K_M, tuned | 6.1 GB | 83.0% | 67 | 3.1 J |
+| **Small** (lossy, two ternary digits) | **5.3 GB** | 81.4% | **41** | 4.1 J |
+| GGUF Q2_K, tuned | 4.8 GB | 69.8% | 78 | 2.5 J |
+| **Tiny** (lossy, one base-5 digit) | **4.2 GB** | 67.9% | **46** | 3.6 J |
 
-Speeds are word-pieces (tokens) a second for one conversation up to 2,000 long, on an RTX 4090 Laptop with 16 GB and an i9-13980HX.
+- **Lossless** fits all 48 layers of the 12B on a 16 GB card; the word table (1.3 GB) stays with the processor. It is faster than the original in llama.cpp here because the original does not fit. The energy is about the same: call it a tie.
+- **Small** is for speed. It is smaller than the 3-bit GGUF and close to it, and it stays coherent.
+- **Tiny** is for the least memory. It answers simple questions well, but it can go round in circles, for example on code. Use it with large models only: on a 1.7B it was too rough to be useful.
+- Word-pieces are tokens; energy is the whole processor chip plus the whole card. How it was measured: [TEST_RESULTS.md](TEST_RESULTS.md).
 
-**Does it still behave like the original?** Compared with Qwen3-1.7B in full 32-bit precision over 2,000 word-pieces:
+A small model, Qwen3-1.7B (original 4.06 GB: 129 a second, 1.26 J in llama.cpp): **Lossless** 2.32 GB, 71 a second, 2.5 J; **Small** 0.82 GB, 135 a second, 1.05 J. When the original already fits on your card, Lossless saves memory, not time or energy.
+
+**Does Lossless still behave like the original?** Compared with Qwen3-1.7B in full 32-bit precision over 2,000 word-pieces:
 
 | | Same next word | Score difference |
 |---|---|---|
 | The original at its normal 16 bits | 98.55% | 1.250% |
-| **Converted, this engine** | **99.50%** | **0.281%** |
+| **Lossless, this engine** | **99.50%** | **0.281%** |
 
 All tests, the commands to repeat them, and what has *not* been tested: **[TEST_RESULTS.md](TEST_RESULTS.md)**.
 
@@ -51,22 +62,32 @@ sh install.sh
 .venv/bin/python studio.py
 ```
 Processor only for now.
+
+Making Small and Tiny also needs PyTorch: `.venv/bin/python -m pip install torch`. This was not tested on Linux.
+
 </details>
 
 ## Use it
 
 **Run a model that is already converted:** download the whole model folder, open the **Chat** tab, choose the folder, press **Load**.
 
-**Convert one yourself:** download a **Qwen3** or **Gemma 4** model in its original `.safetensors` form (BF16, not GGUF). In the **Convert** tab choose its folder and a new empty folder. The original is only read. Every weight is checked against it before the program says *Done*.
+**Convert one yourself:** download a **Qwen3** or **Gemma 4** model in its original `.safetensors` form (BF16, not GGUF). In the **Convert** tab choose its folder, a new empty folder, and one of the three sizes. The original is only read.
+
+![The Convert tab](docs/convert.png)
+
+- *Lossless* works right away. Every weight is checked against the original before the program says *Done*.
+- *Small* and *Tiny* first need PyTorch: double-click **Add Small and Tiny.bat** once (about 3 GB). For a 12B it took 17 minutes on the laptop's card (it used about 10 GB of it). Without an NVIDIA card it can take very long. **Running** a finished Small or Tiny model needs none of this.
 
 Without the window:
 ```bat
 .venv\Scripts\python egypt\egypt_model.py convert MODEL_FOLDER NEW_FOLDER
+.venv\Scripts\python egypt\egypt_model.py small MODEL_FOLDER NEW_FOLDER
+.venv\Scripts\python egypt\egypt_model.py tiny MODEL_FOLDER NEW_FOLDER
 .venv\Scripts\python egypt\egypt_model.py check NEW_FOLDER
 .venv\Scripts\python egypt\egypt_chat.py NEW_FOLDER --card
 ```
 
-**Limits today:** text only (picture and sound parts are kept exactly but not run); Qwen3 and Gemma 4 without mixture-of-experts; talks up to 2,048 word-pieces; it always picks the likeliest next word, so the same question gets the same answer.
+**Limits today:** text only (picture and sound parts are kept exactly but not run); Qwen3 and Gemma 4 without mixture-of-experts; talks up to 2,048 word-pieces, answers up to 1,200; it always picks the likeliest next word, so the same question gets the same answer.
 
 ## The idea
 
@@ -79,12 +100,14 @@ Ordinary compression does badly on model weights, and memory that has to be unpa
 
 The result is about 10.8 bits a weight. The information in 16-bit weights has a floor near 10.5 bits, so there is little left to gain without losing something.
 
+**Small and Tiny** do lose something, in the same math: a weight becomes two ternary digits (-4 to 4) or one base-5 digit (-2 to 2), and three ternary or two base-5 digits share one look-up. Two things keep the model coherent. Whatever a weight loses in the rounding *spills over* to the weights after it, so the errors cancel where it matters. And to know where it matters, the converter lets the model read 72 ordinary chats first.
+
 ## What is in here
 
 | | |
 |---|---|
 | `studio.py` | the window |
-| `egypt/` | the engine: C for the processor, CUDA for the card, and the converter |
+| `egypt/` | the engine: C for the processor, CUDA for the card, and the converters |
 | `tests/` | every test in [TEST_RESULTS.md](TEST_RESULTS.md) |
 | [FORMAT.md](FORMAT.md) | the file format, for people who want to support it elsewhere |
 | [FINDINGS.md](FINDINGS.md) | the research notes: what was tried, measured and rejected |
@@ -101,6 +124,8 @@ Building the engine yourself: `egypt\build.bat` needs gcc (MinGW-w64), and for t
 | The engine is missing | You have the source; get `windows.zip` from Releases |
 | No usable NVIDIA graphics card | Update the NVIDIA driver, or choose *Processor*. The answers are the same |
 | Only plain Qwen3-type and Gemma-4-type models | Other designs are not supported yet |
+| Small and Tiny need PyTorch | Double-click `Add Small and Tiny.bat` once |
+| The card has too little free memory | Close programs that use the card, or use a smaller model |
 | BF16 weights only | Get the original BF16 version, not FP8, GGUF or 4-bit |
 
 Anything else: [open an issue](https://github.com/drogongod/LosslessQuinaryStudio-Prototype/issues) and paste what it said.

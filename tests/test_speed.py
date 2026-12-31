@@ -10,7 +10,7 @@ for th in [int(x) for x in a[1:]] or [m.m.threads]:
         b=[]
         for _ in range(3):
             m.m.pos=at; t=time.perf_counter()
-            for _ in range(6): m.step(100)
+            for _ in range(6): m.next(100)
             b.append(6/(time.perf_counter()-t))
         o.append(f'at word {at}: {max(b):.1f}')
     print(f'{th} threads   '+'   '.join(o)+'   word-pieces/s',flush=True)
