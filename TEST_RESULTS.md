@@ -1,6 +1,6 @@
 # Test results
 
-All run on 2026-12-31 on one laptop: Intel i9-13980HX, 32 GB RAM, NVIDIA RTX 4090 Laptop (16 GB), Windows 11. Every test can be repeated with the commands shown.
+Run on 2026-12-31. Unless it says otherwise, on one laptop: Intel i9-13980HX, 32 GB RAM, NVIDIA RTX 4090 Laptop (16 GB), Windows 11. Every test can be repeated with the commands shown.
 
 **A word-piece** (token) is about three quarters of a word.
 
@@ -69,7 +69,11 @@ The original Qwen3-1.7B in PyTorch / Transformers 5.9 on the same laptop: graphi
 
 Loading and converting may multiply when working out where things are stored.
 
-## 6. What has not been tested
+## 6. Does it work on other computers?
+
+Every change is built, installed and tested on two clean GitHub machines, one Windows and one Linux: [see the runs](https://github.com/drogongod/LosslessQuinaryStudio-Prototype/actions). They have no graphics card, so this covers the processor engine. A tiny made-up model gives **exactly the same whole numbers** there as on the author's laptop, and a tiny made-up Gemma 4 agrees with the standard Transformers library.
+
+## 7. What has not been tested
 
 - Talks longer than 2,048 word-pieces (the current limit), or standard benchmark suites such as MMLU.
 - Energy use.

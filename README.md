@@ -4,12 +4,14 @@
 
 By Jonathan David Wint. Free for noncommercial use; [making money with it needs a paid license](COMMERCIAL.md).
 
+[![tests](https://github.com/drogongod/LosslessQuinaryStudio-Prototype/actions/workflows/test.yml/badge.svg)](https://github.com/drogongod/LosslessQuinaryStudio-Prototype/actions)
+
 ![The chat window](docs/chat.png)
 
 > ### Please read this first
 > - **This does not work with llama.cpp, Ollama, LM Studio, vLLM or Transformers.** The `.egypt5` files are a new format, and today only this program runs them. If you want to add support somewhere else, the format is written down in [FORMAT.md](FORMAT.md).
 > - **This is not quantization.** A 4-bit GGUF is smaller and faster than this, because it throws most of each weight away. Here every bit comes back.
-> - **It is young.** Version 1.0, tested on one computer with two models. Bug reports are welcome.
+> - **It is young.** Version 1.0. The speeds and the graphics card come from one laptop and two models; clean Windows and Linux machines test the processor engine on every change. Bug reports are welcome.
 
 ## What you get
 
