@@ -134,15 +134,16 @@ EXPORT i64 eg_dot(const int16_t *a, const int16_t *b, int n) {  /* for the tests
 typedef struct { int32_t a[32][512] __attribute__((aligned(32))); } Places;
 static __attribute__((noinline)) void addmul_all(Places *P, i64 *out, const int16_t *v, const i64 *m, int T, int d) {
     int used = 0; memset(out, 0, (size_t)d << 3);
-    for (int from = 0; from < T; from += 1 << 16) {              /* 2^16 rows below 2^15 always fit 32 bits */
+    for (int from = 0; from < T; from += 1 << 16, v += (size_t)d << 16) {     /* 2^16 rows below 2^15 always fit 32 bits */
         int to = T - from > 1 << 16 ? from + (1 << 16) : T; i64 any = 0; for (int t = from; t < to; t++) any |= m[t];
         used = bitlen((uint64_t)any); memset(P, 0, (size_t)used << 11);
-        for (int t = from; t < to; t += 4, v += d << 2) {
+        const int16_t *four = v;
+        for (int t = from; t < to; t += 4, four += d << 2) {
             uint8_t place[32], pick[32]; int n = 0, have = to - t < 4 ? to - t : 4; uint32_t w[4] = {0}; for (int i = 0; i < have; i++) w[i] = (uint32_t)m[t + i];
             for (uint32_t left = w[0] | w[1] | w[2] | w[3]; left; left &= left - 1) { int b = __builtin_ctz(left); place[n] = (uint8_t)b; pick[n++] = (uint8_t)((w[0] >> b & 1) | (w[1] >> b & 1) << 1 | (w[2] >> b & 1) << 2 | (w[3] >> b & 1) << 3); }
             if (!n) continue;
             for (int j = 0; j < d; j += 32) {
-                __m256i sum[16][4]; const int16_t *row = v + j;
+                __m256i sum[16][4]; const int16_t *row = four + j;
                 for (int q = 0; q < 4; q++) sum[0][q] = _mm256_setzero_si256();
                 for (int i = 0; i < 4; i++, row += d) for (int q = 0; q < 4; q++) {
                     __m256i x = i < have ? _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(row + (q << 3)))) : _mm256_setzero_si256();
@@ -243,7 +244,7 @@ static int rope(i64 *v, const i64 *c, const i64 *s, int h, i64 *t) {            
     return k;
 }
 static void attend(i64 scale, int d, const int16_t *q, int qe, const int16_t *kc, const int16_t *vc, const int16_t *ke, const int16_t *ve, int T, i64 *out) {
-    int top = -30000; i64 best = INT64_MIN, total = 0; i64 *s = malloc((size_t)T << 3); Places *P = _mm_malloc(sizeof *P, 32); Query *Q = _mm_malloc(sizeof *Q, 32); ask(q, d, Q);
+    int top = -30000; i64 best = INT64_MIN, total = 0; i64 *s = calloc((size_t)T, 8); Places *P = _mm_malloc(sizeof *P, 32); Query *Q = _mm_malloc(sizeof *Q, 32); ask(q, d, Q);
     const int16_t *k = kc;
     for (int t = 0; t < T; t++, k += d) { s[t] = shr(eg_mul(answer(k, Q, d), scale), 24 - F - qe - ke[t]); if (s[t] > best) best = s[t]; if (ve[t] > top) top = ve[t]; }
     for (int t = 0; t < T; t++) { s[t] = two_to_minus((u128)(uint64_t)(best - s[t]) << (60 - F), 32, 30); total += s[t]; }

@@ -15,7 +15,7 @@ if not defined PY (
 echo Using %PY%
 if not exist ".venv\Scripts\python.exe" %PY% -m venv .venv || goto failed
 ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt || goto failed
-if not exist "egypt\egypt_model.dll" (
+if not exist "egypt\egypt_engine.dll" (
     echo.
     echo NOTE: the engine is not in this folder. Download the ready-to-run zip from the Releases page instead,
     echo or build it with egypt\build.bat ^(needs gcc^).

@@ -6,14 +6,14 @@ VERSION='1.0.0'
 THREADS=min(24,os.cpu_count() or 1); HERE=os.path.dirname(os.path.abspath(__file__)); EXT='.dll' if os.name=='nt' else '.so'
 def usable():
     """Why the engine can not start on this computer, or nothing if it can."""
-    if not os.path.exists(HERE+'/egypt_model'+EXT): return 'The engine file egypt_model'+EXT+' is missing. Download the ready-to-run zip from the Releases page, or run '+('build.bat' if os.name=='nt' else 'build.sh')+' in the egypt folder.'
+    if not os.path.exists(HERE+'/egypt_engine'+EXT): return 'The engine file egypt_engine'+EXT+' is missing. Download the ready-to-run zip from the Releases page, or run '+('build.bat' if os.name=='nt' else 'build.sh')+' in the egypt folder.'
     if os.name=='nt': ok=C.WinDLL('kernel32').IsProcessorFeaturePresent(40)      # 40 = AVX2
     else:
         try: ok=all(w in open('/proc/cpuinfo').read() for w in ('avx2','bmi2'))
         except OSError: ok=True
     return '' if ok else 'This processor is too old: the engine needs AVX2 (most Intel processors since 2013 and AMD since 2015).'
 if usable(): raise SystemExit(usable())
-L=C.CDLL(HERE+'/egypt_model'+EXT); L.egypt5t_begin()
+L=C.CDLL(HERE+'/egypt_engine'+EXT); L.egypt5t_begin()
 P=C.c_void_p; I=C.c_int32; p=lambda a:a.ctypes.data_as(P).value
 class Mat(C.Structure): _fields_=[(n,P) for n in 'blocks top spill deep spillat deepat base low'.split()]+[(n,I) for n in 'M K S C'.split()]+[('card',P),('there',C.c_int64)]
 class NormW(C.Structure): _fields_=[('sig',P),('down',P),('top',I),('n',I)]

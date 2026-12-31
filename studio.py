@@ -138,7 +138,7 @@ class Studio:
             variable.set(folder)
 
     def _engine_ready(self, box):
-        if built('egypt_model'):
+        if built('egypt_engine'):
             return True
         self.put(box, f'The engine is missing. Download the ready-to-run zip from {HOME}/releases, or build it yourself: see README.md.\n')
         return False

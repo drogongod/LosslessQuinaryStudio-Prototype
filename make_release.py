@@ -10,6 +10,6 @@ files = subprocess.run(['git', 'ls-files'], capture_output=True, text=True, chec
 files = [f for f in files if f and not f.startswith(('older_tools/', 'research/', '.git')) and f not in ('make_release.py', 'install.sh')]
 os.makedirs('dist', exist_ok=True)
 with zipfile.ZipFile(f'dist/{name}.zip', 'w', zipfile.ZIP_DEFLATED) as z:
-    for f in files + ['egypt/egypt_model.dll', 'egypt/egypt_card.dll']:
+    for f in files + ['egypt/egypt_engine.dll', 'egypt/egypt_card.dll']:
         z.write(f, f'{name}/{f}')
 print(name, os.path.getsize(f'dist/{name}.zip'), 'bytes, SHA-256', hashlib.sha256(open(f'dist/{name}.zip', 'rb').read()).hexdigest())
