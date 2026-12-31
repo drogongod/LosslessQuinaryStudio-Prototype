@@ -17,6 +17,7 @@
  * Numbers passed between layers are whole numbers counting 1/2^32.
  */
 #include "egypt5t.c"
+#include "egypt_small.c"
 #define F 32
 
 /* ---- the scribe's prepared tables (scale 2^60, angles in 1/2^64 turns) ---- */
@@ -173,6 +174,13 @@ static int fit15(const i64 *v, int16_t *o, int n) {              /* 15-bit input
     return s;
 }
 
+/* Tables in the small format carry a pointer to it in `small`; the others are exact. Tables fed together may be mixed. */
+static void feed(const Mat *const *m, i64 *const *y, int n, const int16_t *q, int e) {
+    const Mat *a[8]; const Small *b[8]; i64 *ya[8], *yb[8]; int na = 0, nb = 0;
+    for (int i = 0; i < n; i++) if (m[i]->small) { b[nb] = m[i]->small; yb[nb++] = y[i]; } else { a[na] = m[i]; ya[na++] = y[i]; }
+    if (na) run(a, ya, na, q, e);
+    if (nb) run_small(b, yb, nb, q, e);
+}
 /* ---- the model ---- */
 typedef struct { const i64 *sig; const int32_t *down; int32_t top, n; } NormW;    /* weight = sig x 2^(top-down-134) */
 /* A table with M = 0 or a norm with n = 0 means the model has none there. kind: which turning speeds. window: 0 = sees everything. */
@@ -203,7 +211,7 @@ static int norm(const i64 *x, i64 *o, const NormW *w, i64 eps, i64 *tmp) {
 static void tofix(i64 *v, int n, int e) { for (int i = 0; i < n; i++) v[i] = shr(v[i], -(e + F)); }
 
 EXPORT int egypt_start(Model *m) {
-    if ((m->hidden | m->inner) & 127 || m->heads > 256) return 1;
+    if ((m->hidden | m->inner) & 127 || m->heads > 256 || m->inner > 65536) return 1;
     m->pos = 0; egypt5t_begin(); size_t rows = 0, cells = 0;
     const Layer *l = m->layer;
     for (volatile int left = m->layers; left > 0; left--, l++) {      /* volatile: keeps the compiler from turning the steps into a multiply */
@@ -272,25 +280,70 @@ static void add_in(const Model *m, i64 *x, i64 *a, const NormW *after, i64 *t, i
     if (after->n) { int e = norm(a, t, after, m->eps, t2); tofix(t, H, e); a = t; }
     for (int i = 0; i < H; i++) x[i] += a[i];
 }
+/* a -> a x curve(a) x b, by all threads together, 1024 numbers a job. Three rounds, because the largest number decides how far to halve. */
+typedef struct { const Model *m; i64 *a, *b, *c, *tk, *tv, *tq; int zoom, round, sa, sb, sk; uint64_t any[4][64], top[4][64]; } Curve;
+static void look(const i64 *v, int n, uint64_t *any, uint64_t *top) { uint64_t m = 0, t = 0; for (int i = 0; i < n; i++) { uint64_t a = (uint64_t)(v[i] < 0 ? -v[i] : v[i]); m |= a; if (a > t) t = a; } *any = m; *top = t; }
+static int fit_by(const Curve *w, int k, int jobs, i64 limit) {              /* the same choice as fit() */
+    uint64_t m = 0, t = 0; for (int j = 0; j < jobs; j++) { m |= w->any[k][j]; if (w->top[k][j] > t) t = w->top[k][j]; }
+    int s = bitlen(m) - bitlen((uint64_t)limit); if (s < 0) s = 0; if (shr((i64)t, s) > limit) s++; return s;
+}
+static void do_curve(void *arg, int j) {
+    Curve *w = arg; const Model *m = w->m; int o = j << 10, n = m->inner - o, zoom = w->zoom; if (n > 1024) n = 1024; i64 *a = w->a + o, *b = w->b + o, *c = w->c + o, *tk = w->tk + o, *tv = w->tv + o, *tq = w->tq + o;
+    if (w->round == 0) {
+        for (int i = 0; i < n; i++) {                                            /* table, then a straight line */
+            i64 g = a[i] + ((i64)16 >> zoom << F); if (g < 0) g = 0; if (g > (i64)32 >> zoom << F) g = (i64)32 >> zoom << F;
+            int at = (int)(g >> (F - 6 - zoom)); tk[i] = m->curve[at + 1] - m->curve[at]; tv[i] = (g >> (F - 22 - zoom)) & 65535; tq[i] = m->curve[at];
+        }
+        eg_vmul(tk, tv, c, n, 9); for (int i = 0; i < n; i++) c[i] = shr(tq[i] + shr(c[i], 16), 8);     /* scale 2^-22 */
+        look(a, n, &w->any[0][j], &w->top[0][j]); look(b, n, &w->any[1][j], &w->top[1][j]);
+    } else if (w->round == 1) {
+        for (int i = 0; i < n; i++) { a[i] = shr(a[i], w->sa); b[i] = shr(b[i], w->sb); }
+        eg_vmul(a, c, tk, n, 12); look(tk, n, &w->any[2][j], &w->top[2][j]);
+    } else { for (int i = 0; i < n; i++) tk[i] = shr(tk[i], w->sk); eg_vmul(tk, b, a, n, 10); }
+}
+static int curve(Curve *w, int N) {
+    int jobs = (N + 1023) >> 10; w->round = 0; share(do_curve, w, jobs);
+    w->sa = fit_by(w, 0, jobs, ((i64)1 << 23) - 1); w->sb = fit_by(w, 1, jobs, ((i64)1 << 19) - 1); w->round = 1; share(do_curve, w, jobs);
+    w->sk = fit_by(w, 2, jobs, ((i64)1 << 23) - 1); w->round = 2; share(do_curve, w, jobs);
+    return w->sa - F - 22 + w->sk + w->sb - F;
+}
 /* One word through the model. logits: vocab numbers at scale 2^-32, or NULL to skip them. */
-typedef struct { Model *m; int word; i64 *logits; } Step;
+/* The whole model on the graphics card (egypt_card_model.h), when it fits there: same whole numbers, no waiting for each other. */
+typedef int (*WholeStart)(const Model *, int *); typedef int (*WholeStep)(const Model *, const i64 *, const i64 *, const i64 *, i64 *, int, int16_t *, int *);
+static struct { const Model *m; WholeStep step; } whole;
+EXPORT int egypt_whole(const Model *m, void *start, void *step) {            /* 0 = from now on the card does it all */
+    WholeStart go; int head = 0; whole.m = NULL; if (!m) return 0;
+    memcpy(&go, &start, sizeof go); memcpy(m->work, L2, sizeof L2); int bad = go(m, &head); if (bad) return bad;
+    memcpy(&whole.step, &step, sizeof step); whole.m = m; return 0;
+}
+static int all_there(const Model *m) { return whole.m == m && (m->head.small ? m->head.small->card != NULL : m->head.card && m->head.there == m->head.S); }      /* the output table too */
+typedef struct { Model *m; int word; i64 *logits; int best, failed; } Step;       /* best: -1 = only the likeliest word is wanted */
 static void lead_step(void *arg) {
     Model *m = ((Step *)arg)->m; int word = ((Step *)arg)->word; i64 *logits = ((Step *)arg)->logits;
     int H = m->hidden, N = m->inner, zoom = m->gelu ? 1 : 0;
     size_t big = (size_t)(N > H ? N : H) + 8192;
     i64 *x = m->work, *a = x + big, *b = a + big, *c = b + big, *tq = c + big, *tk = tq + big, *tv = tk + big; int16_t *s = (int16_t *)(tv + big);
     i64 cs[512], sn[512];
-    {   uint16_t *raw = (uint16_t *)a; egypt5t_word(&m->embed, word, raw);                                    /* look the word up */
+    if (m->embed.small) { small_word(m->embed.small, word, a); int sh = 24 - m->embed.small->low - F; for (int i = 0; i < H; i++) x[i] = shr(eg_mul(m->word, a[i]), sh); }
+    else {
+        uint16_t *raw = (uint16_t *)a; egypt5t_word(&m->embed, word, raw);                                    /* look the word up */
         for (int i = 0; i < H; i++) { int e = (raw[i] >> 7) & 255, v = raw[i] & 127; if (e) v |= 128; else e = 1; i64 t = eg_mul(m->word, v); x[i] = shr(raw[i] >> 15 ? -t : t, 154 - e - F); }
     }
     for (int k = 0; k < 2; k++) for (int i = k << 8; i < (k << 8) + (m->span[k] >> 1); i++) { eg_turn((uint64_t)m->angle[i], cs + i, sn + i); cs[i] = shr(cs[i], 42); sn[i] = shr(sn[i], 42); m->angle[i] = (i64)((uint64_t)m->angle[i] + m->step[i]); }
+    if (whole.m == m) {
+        Step *o = arg; int e = 0, r = whole.step(m, x, cs, sn, logits, logits || o->best, s, &e);
+        if (r == -3) { o->failed = 1; return; }
+        if (r == -2) { memset(s + H, 0, 256); feed((const Mat *[]){&m->head}, &logits, 1, s, e); }     /* the output table stayed with the processor */
+        if (o->best) o->best = r; else if (logits && m->cap) { Cap cp = {m, logits}; share(do_cap, &cp, (m->vocab + 4095) >> 12); }
+        m->pos++; return;
+    }
     int16_t *kc = m->kc, *vc = m->vc, *ke = m->ke, *ve = m->ve;
     const Layer *l = m->layer;
     for (int li = 0; li < m->layers; li++, l++) {
         int d = l->dim, h = d >> 1, r = l->kind << 8, own = l->v.M != 0, copies = 0; while ((l->kv << copies) < m->heads) copies++;
         size_t span = (size_t)eg_mul(m->maxlen, d), here = (size_t)eg_mul(m->pos, d);
-        int e = norm(x, a, &l->n1, m->eps, b); e += fit15(a, s, H);
-        run((const Mat *[]){&l->q, &l->k, &l->v}, (i64 *[]){tq, tk, tv}, own ? 3 : 2, s, e);
+        int e = norm(x, a, &l->n1, m->eps, b); e += fit15(a, s, H); memset(s + H, 0, 256);
+        feed((const Mat *[]){&l->q, &l->k, &l->v}, (i64 *[]){tq, tk, tv}, own ? 3 : 2, s, e);
         int16_t *k0 = kc, *v0 = vc, *ke0 = ke, *ve0 = ve; i64 *pk = tk, *pv = own ? tv : tk;
         for (int i = 0; i < l->kv; i++, kc += span, vc += span, ke += m->maxlen, ve += m->maxlen, pk += d, pv += d) {
             int f = norm(pk, a, &l->kn, m->eps, b); f += rope(a, cs + r, sn + r, h, b) - 18; ke[m->pos] = (int16_t)(f + fit15(a, kc + here, d)); row_to_bytes(kc + here, d);
@@ -300,29 +353,29 @@ static void lead_step(void *arg) {
         int T = m->pos + 1, from = l->window && T > l->window ? T - l->window : 0;
         Heads hw = {m, l, tq, cs + r, sn + r, k0, v0, ke0, ve0, from, T - from, copies}; share(do_head, &hw, m->heads);
         int hd = (int)eg_mul(d, m->heads);
-        memset(s, 0, (size_t)l->o.K << 1); e = fit15(tq, s, hd) - F; run((const Mat *[]){&l->o}, &a, 1, s, e);
+        memset(s, 0, (size_t)l->o.K << 1); e = fit15(tq, s, hd) - F; feed((const Mat *[]){&l->o}, &a, 1, s, e);
         add_in(m, x, a, &l->after1, b, c);
 
-        e = norm(x, a, &l->n2, m->eps, b); e += fit15(a, s, H);
-        run((const Mat *[]){&l->gate, &l->up}, (i64 *[]){a, b}, 2, s, e);
-        for (int i = 0; i < N; i++) {                                              /* the curve: table, then a straight line */
-            i64 g = a[i] + ((i64)16 >> zoom << F); if (g < 0) g = 0; if (g > (i64)32 >> zoom << F) g = (i64)32 >> zoom << F;
-            int at = (int)(g >> (F - 6 - zoom)); tk[i] = m->curve[at + 1] - m->curve[at]; tv[i] = (g >> (F - 22 - zoom)) & 65535; tq[i] = m->curve[at];
-        }
-        eg_vmul(tk, tv, c, N, 9); for (int i = 0; i < N; i++) c[i] = shr(tq[i] + shr(c[i], 16), 8);     /* scale 2^-22 */
-        e = fit(a, a, N, ((i64)1 << 23) - 1) - F - 22; eg_vmul(a, c, tk, N, 12);
-        e += fit(tk, tk, N, ((i64)1 << 23) - 1); e += fit(b, b, N, ((i64)1 << 19) - 1) - F; eg_vmul(tk, b, a, N, 10);
-        e += fit15(a, s, N); run((const Mat *[]){&l->down}, &a, 1, s, e);
+        e = norm(x, a, &l->n2, m->eps, b); e += fit15(a, s, H); memset(s + H, 0, 256);
+        feed((const Mat *[]){&l->gate, &l->up}, (i64 *[]){a, b}, 2, s, e);
+        Curve cv = {.m = m, .a = a, .b = b, .c = c, .tk = tk, .tv = tv, .tq = tq, .zoom = zoom}; e = curve(&cv, N);
+        e += fit15(a, s, N); memset(s + N, 0, 256); feed((const Mat *[]){&l->down}, &a, 1, s, e);
         add_in(m, x, a, &l->after2, b, c);
         if (l->shrink) { __m256i by = _mm256_set1_epi64x(l->shrink); for (int i = 0; i < H; i += 4) _mm256_storeu_si256((__m256i *)(x + i), mul4(_mm256_loadu_si256((const __m256i *)(x + i)), by, 5)); for (int i = 0; i < H; i++) x[i] = shr(x[i], l->shrinkdown); }
     }
     if (logits) {
-        int e = norm(x, a, &m->last, m->eps, b); e += fit15(a, s, H); run((const Mat *[]){&m->head}, &logits, 1, s, e);
+        int e = norm(x, a, &m->last, m->eps, b); e += fit15(a, s, H); memset(s + H, 0, 256); feed((const Mat *[]){&m->head}, &logits, 1, s, e);
         if (m->cap) { Cap cp = {m, logits}; share(do_cap, &cp, (m->vocab + 4095) >> 12); }
     }
     m->pos++;
 }
 EXPORT int egypt_step(Model *m, int word, i64 *logits) {
     if (m->pos >= m->maxlen || word < 0 || word >= m->vocab) return 1;
-    Step s = {m, word, logits}; together(m->threads, lead_step, &s); return 0;
+    Step s = {m, word, logits, 0, 0}; together(all_there(m) && !m->cap ? 1 : m->threads, lead_step, &s); return s.failed ? 2 : 0;
+}
+/* One word in, the likeliest next word out (or -1). Saves carrying a quarter million scores off the card. scores: room for vocab numbers. */
+EXPORT int egypt_next(Model *m, int word, i64 *scores) {
+    if (!all_there(m)) { if (egypt_step(m, word, scores)) return -1; int r = 0; for (int i = 1; i < m->vocab; i++) if (scores[i] > scores[r]) r = i; return r; }
+    if (m->pos >= m->maxlen || word < 0 || word >= m->vocab) return -1;
+    Step s = {m, word, NULL, -1, 0}; together(1, lead_step, &s); return s.failed ? -1 : s.best;
 }

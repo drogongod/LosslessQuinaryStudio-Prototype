@@ -15,25 +15,38 @@ def usable():
 if usable(): raise SystemExit(usable())
 L=C.CDLL(HERE+'/egypt_engine'+EXT); L.egypt5t_begin()
 P=C.c_void_p; I=C.c_int32; p=lambda a:a.ctypes.data_as(P).value
-class Mat(C.Structure): _fields_=[(n,P) for n in 'blocks top spill deep spillat deepat base low'.split()]+[(n,I) for n in 'M K S C'.split()]+[('card',P),('there',C.c_int64)]
+class Mat(C.Structure): _fields_=[(n,P) for n in 'blocks top spill deep spillat deepat base low'.split()]+[(n,I) for n in 'M K S C'.split()]+[('card',P),('there',C.c_int64),('small',P)]
+class Small(C.Structure): _fields_=[('data',P)]+[(n,I) for n in 'M K S G digits planes wide low'.split()]+[('card',P)]
 class NormW(C.Structure): _fields_=[('sig',P),('down',P),('top',I),('n',I)]
 class Layer(C.Structure): _fields_=[(n,Mat) for n in 'q k v o gate up down'.split()]+[(n,NormW) for n in 'n1 n2 qn kn vn after1 after2'.split()]+[(n,I) for n in 'kv dim kind window shrink shrinkdown'.split()]
 class Model(C.Structure): _fields_=[('layer',P),('embed',Mat),('head',Mat),('last',NormW)]+[(n,I) for n in 'layers heads hidden inner vocab maxlen threads gelu'.split()]+[(n,I*2) for n in 'theta span turning'.split()]+[(n,I) for n in 'rootscale cap wordscale spare'.split()]+[('eps',C.c_int64),('pos',I),('spare2',I)]+[(n,P) for n in 'curve angle step kc vc ke ve'.split()]+[('scale',C.c_int64*2),('word',C.c_int64),('cap2',C.c_int64),('work',P)]
 class Card:
     """The optional graphics card engine (egypt_card.cu). It gives the same whole numbers as the processor."""
-    SPARE=400*2**20                                          # left free for the screen and other programs
+    SPARE=200*2**20                                          # left free for the screen and other programs
     def __init__(s,rows,K,want):
-        s.on=False; s.held=[]; s.why=''; f=HERE+'/egypt_card'+EXT
+        s.on=False; s.held=[]; s.why=''; s.keep=0;               # keep = bytes to leave for the rest of the model
+        f=HERE+'/egypt_card'+EXT
         if not os.path.exists(f): s.why='the graphics card engine is not built'; return
         try: s.L=C.CDLL(f)
         except OSError: s.why='the graphics card engine could not start'; return
         s.L.card_free.restype=C.c_int64; s.L.card_load.restype=P; s.L.card_load.argtypes=[P,I]+[P]*7; s.L.card_drop.argtypes=[P]; s.L.card_error.restype=C.c_char_p
         if s.L.card_open(C.c_int64(rows),K,C.c_int64(want),C.c_int64(s.SPARE)): s.L.card_close(); s.why='no usable NVIDIA graphics card, or its memory is full'; return
         s.on=True; L.egypt5t_card(C.cast(s.L.card_begin,P),C.cast(s.L.card_end,P))
+    def small(s,groups,rows):
+        """Room for the inputs and answers of tables in the small format."""
+        if not s.on: return
+        s.L.card_small_load.restype=P; s.L.card_small_size.restype=C.c_int64
+        if s.L.card_small_open(groups,C.c_int64(rows)): s.close(); s.why='the graphics card has too little memory'; return
+        L.small_card(*[C.cast(getattr(s.L,'card_small_'+n),P) for n in ('in','ups','begin','end')])
+    def load_small(s,t):
+        if not s.on: return 0
+        t.card=s.L.card_small_load(C.byref(t))
+        if t.card: s.held.append(t.card)
+        return 1 if t.card else 0
     def load(s,t,size):
         """Copy one table to the card, or as many of its strips as there is room for; the rest stays with the processor. Returns the share on the card."""
         if not s.on: return 0
-        whole=t; n=min(t.S,max(0,s.L.card_free()-2**16)*t.S*100//(size*102)); n=n if n==t.S else n//32*32
+        whole=t; n=min(t.S,max(0,s.L.card_free()-s.keep-2**16)*t.S*100//(size*102)); n=n if n==t.S else n//32*32
         if n<=0: return 0
         t=Mat.from_buffer_copy(whole); t.S=n; t.M=min(t.M,n*32)
         cols=1024                                            # big tables: few long jobs; small ones: enough short jobs to keep the card busy
@@ -45,7 +58,7 @@ class Card:
         s.held.append(t.card); whole.card=t.card; whole.there=n; return n/whole.S
     def close(s):
         if not s.on: return
-        L.egypt5t_card(None,None); s.on=False
+        L.egypt5t_card(None,None); L.small_card(None,None,None,None); s.on=False
         for h in s.held: s.L.card_drop(h)
         s.L.card_close()
 def full_speed(on=True):
@@ -54,7 +67,7 @@ def full_speed(on=True):
     class T(C.Structure): _fields_=[('Version',C.c_ulong),('Control',C.c_ulong),('State',C.c_ulong)]
     k=C.WinDLL('kernel32'); k.GetCurrentProcess.restype=P; t=T(1,1 if on else 0,0); return bool(k.SetProcessInformation(P(k.GetCurrentProcess()),4,C.byref(t),C.sizeof(t)))
 if os.environ.get('EGYPT_FULL_SPEED','1')!='0': full_speed()
-KEYS='blocks top spill deep spillat deepat base low'.split(); NAME='model.egypt5'; KIND='EGYPT5_EXACT_2'
+KEYS='blocks top spill deep spillat deepat base low'.split(); NAME='model.egypt5'; KIND='EGYPT5_EXACT_2'; SMALL='EGYPT_SMALL_1'
 def shape(M,k): K=(k+127)//128*128; return M,K,(M+31)//32,(K+1023)//1024
 def pack(u):
     """BF16 bits -> the arrays of one table (egypt5t.c). Exact."""
@@ -63,6 +76,7 @@ def pack(u):
     if bad: raise SystemExit('the weights hold infinity or not-a-number' if bad==1 else 'weights too far apart in size to run safely')
     a.update(blocks=np.empty(S*K*40,np.uint8),spill=np.zeros(int(a['spillat'][-1])+16,np.uint8),deep=np.empty(int(a['deepat'][-1])+1,np.uint8)); a['deep'][-1]=0
     L.egypt5t_pack(P(p(u)),M,k,P(p(a['blocks'])),P(p(a['top'])),P(p(a['spill'])),P(p(a['deep'])),*q); return {x:a[x] for x in KEYS}
+def small_table(d,M,k,how): digits,planes,wide,low=how; G=-(-k//wide); return Small(p(d),M,k,-(-M//32),G,digits,planes,wide,low)
 def table(a,M,k): return Mat(*[p(a[x]) for x in KEYS],*shape(M,k))
 def read(path):
     """The converted file: 8-byte header length, a list of names, types, shapes and places, then the raw arrays."""
@@ -71,7 +85,7 @@ def read(path):
         if not 0<n<10**8: raise SystemExit('not a converted Egyptian model')
         h=json.loads(f.read(n))
     if h.get('kind')=='EGYPT5_EXACT_1': raise SystemExit('this file is in the older, larger format; please convert the original model again')
-    if h.get('kind')!=KIND: raise SystemExit('not a converted Egyptian model')
+    if h.get('kind') not in (KIND,SMALL): raise SystemExit('not a converted Egyptian model')
     m=np.memmap(path,np.uint8,'r'); at=(8+n+63)//64*64
     if len(m)!=at+h['bytes']: raise SystemExit('the converted file is cut short or damaged')
     return h,{k:np.frombuffer(m,d,int(np.prod(q)),at+o).reshape(q) for k,(d,q,o) in h['parts'].items()}
@@ -118,11 +132,16 @@ class Egypt:
     def __init__(s,folder,maxlen=512,threads=8,card=False):
         if not os.path.exists(folder+'/'+NAME): raise SystemExit('this folder holds no converted model: '+folder)
         s.head,s.parts=read(folder+'/'+NAME); D=design(json.load(open(folder+'/config.json',encoding='utf-8'))); c=D['c']; s.cfg=c; s.keep=[]; s.bytes=0; s.weights=0; done={}; q='self_attn.'
-        sh=[v for v in s.head['shapes'].values() if len(v)==3]; most=max(v[2] for v in sh); s.card=None; s.on_card=0
-        if card: s.card=Card(max(max(v[0] for v in sh),2*c['intermediate_size'],3*max(kv*d for kv,d,_,_ in D['layers']),*[c['num_attention_heads']*d+2*kv*d for kv,d,_,_ in D['layers']])+1024,most,int(sum(s.parts[n+'|'+k].nbytes for n in s.head['shapes'] if n+'|blocks' in s.parts for k in KEYS)*1.03)+2**17*len(sh))
+        sh=[v for v in s.head['shapes'].values() if len(v)==3]; most=max(128,max(v[2] for v in sh)); s.card=None; s.on_card=0
+        if card: s.card=Card(max(max(v[0] for v in sh),2*c['intermediate_size'],3*max(kv*d for kv,d,_,_ in D['layers']),*[c['num_attention_heads']*d+2*kv*d for kv,d,_,_ in D['layers']])+1024,most,int(sum(s.parts[n+'|'+k].nbytes for n in s.head['shapes'] if n+'|blocks' in s.parts for k in KEYS)*1.03)+2**17*len(sh)+s.room(D,maxlen)+sum((v[0]+31)//32*-(-v[1]//w)*(32+640*pl)+512 for n,(dg,pl,w,_) in (s.head.get('small') or {}).items() for v in [s.head['shapes'][n]]))
+        few=s.head.get('small') or {}
+        if s.card and few: s.card.small(max(-(-s.head['shapes'][n][1]//v[2]) for n,v in few.items())+1,max(max(v[0] for v in sh),2*c['intermediate_size']+256,*[c['num_attention_heads']*d+2*kv*d+256 for kv,d,_,_ in D['layers']])+1024)
         def hold(a): s.keep.append(a); return p(a)
         def mat(n):
             n=s.head['same'].get(n,n)
+            if n in few and n not in done:
+                a=s.parts[n+'|small']; M,k,_=s.head['shapes'][n]; t=small_table(a,M,k,few[n]); s.weights+=M*k; s.bytes+=a.nbytes; s.keep+=[a,t]; done[n]=Mat(M=M,K=t.G*t.wide,small=C.addressof(t))
+                if s.card: s.on_card+=a.nbytes*s.card.load_small(t)
             if n not in done:
                 a={k:s.parts[n+'|'+k] for k in KEYS}; M,k,_=s.head['shapes'][n]; s.weights+=M*k; s.bytes+=sum(v.nbytes for v in a.values()); s.keep.append(a); t=done[n]=table(a,M,k); size=sum(v.nbytes for v in a.values())
                 if s.card: s.on_card+=int(size*s.card.load(t,size))
@@ -141,29 +160,38 @@ class Egypt:
             A[i]=Layer(*[mat(w(x)) if x!=q+'v_proj' or not (g and kind) else Mat() for x in (q+'q_proj',q+'k_proj',q+'v_proj',q+'o_proj','mlp.gate_proj','mlp.up_proj','mlp.down_proj')],
                 norm(w('input_layernorm')),norm(w('pre_feedforward_layernorm' if g else 'post_attention_layernorm')),norm(w(q+'q_norm')),norm(w(q+'k_norm')),norm(None,d if g else 0),
                 norm(w('post_attention_layernorm') if g else None),norm(w('post_feedforward_layernorm') if g else None),kv,d,kind,window,*sh)
+        if s.card: s.card.keep=s.room(D,maxlen)                  # the word table comes last and may stay with the processor; the layers must not
         E=mat(D['pre']+'embed_tokens.weight'); H=mat('lm_head.weight') if 'lm_head.weight' in s.head['shapes'] else E; s.keep.append(A); g=int(D['gemma']); pair=lambda x:(I*2)(*D[x])
         s.m=Model(C.cast(A,P),E,H,norm(D['pre']+'norm.weight'),len(D['layers']),c['num_attention_heads'],c['hidden_size'],c['intermediate_size'],E.M,maxlen,threads,g,pair('theta'),pair('span'),pair('turning'),1-g,D.get('cap',0),g,0,round(c['rms_norm_eps']*2**64))
-        e=L.egypt_start(C.byref(s.m)); assert e==0,('unsupported shape',e)
+        e=L.egypt_start(C.byref(s.m)); assert e==0,('unsupported shape',e); s.whole=False
+        if s.card and s.card.on: s.whole=L.egypt_whole(C.byref(s.m),C.cast(s.card.L.card_model_start,P),C.cast(s.card.L.card_model_step,P))==0
         s.out=np.empty(E.M,np.int64)
         if s.on_card and s.on_card>.99*s.bytes: s.m.threads=min(threads,8)       # everything fits on the card: more threads only add heat
+    @staticmethod
+    def room(D,maxlen):
+        """Bytes the card needs besides the tables to run the whole model (card_model_room, rounded up)."""
+        c=D['c']; big=max(c['hidden_size'],c['intermediate_size'])+8192
+        return sum((min(w or maxlen,maxlen)+31)//32*32*kv*(4*d+4)+512 for kv,d,_,w in D['layers'])+big*80+c['num_attention_heads']*(maxlen+32)*8+c['vocab_size']*9+(len(D['layers'])*7+1)*(c['hidden_size']+1024)*12+2**22
     def where(s):
         """Where the weights are, in words."""
         if not s.card: return 'Runs on the processor.'
         if not s.on_card: return f'Runs on the processor: {s.card.why or "no room on the graphics card"}.'
         return 'Runs on the graphics card.' if s.on_card>.99*s.bytes else f'Runs on the graphics card ({s.on_card/1e9:.1f} of {s.bytes/1e9:.1f} GB); the processor does the rest at the same time.'
     def close(s):
-        if s.m: L.egypt_stop(C.byref(s.m)); s.m=None
+        if s.m: L.egypt_whole(None,None,None); L.egypt_stop(C.byref(s.m)); s.m=None
         if s.card: s.card.close()
     def reset(s): L.egypt_reset(C.byref(s.m))
     def step(s,w,scores=True):
-        if L.egypt_step(C.byref(s.m),int(w),P(p(s.out)) if scores else None): raise RuntimeError('out of room')
+        e=L.egypt_step(C.byref(s.m),int(w),P(p(s.out)) if scores else None)
+        if e: raise RuntimeError('out of room' if e==1 else 'the graphics card stopped working: '+s.card.L.card_error().decode())
         return s.out                                     # whole numbers counting 1/2^32
     def say(s,ids,n,stop=()):
         s.reset()
         for i in ids[:-1]: s.step(i,False)
         w=ids[-1]
         for _ in range(n):
-            w=int(s.step(w).argmax())
+            w=L.egypt_next(C.byref(s.m),int(w),P(p(s.out)))
+            if w<0: raise RuntimeError('out of room, or the graphics card stopped working')
             if w in stop: return
             yield w
 def launchers(folder):
@@ -243,6 +271,10 @@ def write(names,T,spare,path,log):
 
 def check(path):
     h,a=read(path)
+    if h['kind']==SMALL:
+        for n,v in a.items():
+            if hashlib.sha256(np.ascontiguousarray(v)).hexdigest()!=h['sha256'][n]: raise SystemExit('DAMAGED: '+n)
+        return len(a)
     for n in h['shapes']:
         if n+'|raw' in a: w=a[n+'|raw']
         elif n+'|sig' in a: M=h['shapes'][n][0]; g=a[n+'|sig']; e=M-a[n+'|down'].astype(np.int64); v=np.abs(g); w=(np.where(g<0,0x8000,0)|np.where(v>127,e<<7,0)|(v&127)).astype(np.uint16)

@@ -15,6 +15,8 @@ By Jonathan David Wint. Free for noncommercial use; [making money with it needs 
 
 ## What you get
 
+**Lossless: the free lunch.** 🥪 A smaller file, and every bit still there.
+
 | Model, nothing rounded | Original | Converted, and it runs like that | Graphics card | Processor |
 |---|---|---|---|---|
 | Qwen3-1.7B | 4.06 GB | **2.32 GB** (57%) | 27 to 38 a second | 11 to 12.5 a second |

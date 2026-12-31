@@ -41,7 +41,7 @@
 #define LO(v) _mm256_castsi256_si128(v)
 #define HI(v) _mm256_extracti128_si256(v, 1)
 typedef __int128 i128; typedef unsigned __int128 u128; typedef int64_t i64;
-typedef struct { const uint8_t *blocks, *top, *spill, *deep; const i64 *spillat, *deepat; const int16_t *base, *low; int32_t M, K, S, C; void *card; i64 there; } Mat;   /* card: copy of the first `there` strips on the graphics card, or NULL */
+typedef struct { const uint8_t *blocks, *top, *spill, *deep; const i64 *spillat, *deepat; const int16_t *base, *low; int32_t M, K, S, C; void *card; i64 there; const struct Small *small; } Mat;   /* card: copy of the first `there` strips on the graphics card, or NULL */
 
 /* halve one, double the other, keep the rows that count */
 EXPORT __attribute__((noinline)) i64 eg_mul(i64 a, i64 b) {

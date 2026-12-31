@@ -37,25 +37,30 @@ def code():
     check('no multiply, divide or decimals in the card program',len(ops)>200 and not odd,f'{len(ops)} instructions, {same} doublings; '+'; '.join(odd[:8]))
     chip=re.findall(r'/\*[0-9a-f]{4}\*/\s+(?:@!?U?P\w+\s+)?([A-Z][\w.]*)\s*([^;]*);',see('-sass')); odd=[]; same=0; held={}
     for o,a in chip:
-        k=[x.strip() for x in a.split(',')]
+        a=a.replace('.reuse',''); k=[x.strip() for x in a.split(',')]
         if re.fullmatch(r'U?R\d+',k[0]):                       # remember registers that hold a plain number
             if (o.startswith(('MOV','UMOV')) or o=='IMAD.MOV.U32') and re.fullmatch(r'0x[0-9a-f]+',k[-1]): held[k[0]]=k[-1]; continue
             now=held.pop(k[0],None)
             if now and k[0] in k[1:]: a=','.join([k[0]]+[now if x==k[0] else x for x in k[1:]])
         a=','.join([k[0]]+[held.get(x,x) for x in [y.strip() for y in a.split(',')][1:]])
-        if not re.match(r'U?(IMAD|IMUL|XMAD|F|D|MUFU|HADD|HMUL|I2F|VIMAD)',o) or o=='FLO.U32' or o.startswith('FLO'): continue
+        if not re.match(r'U?(IMAD|IMUL|XMAD|F|D|MUFU|HADD|HMUL|I2F|VIMAD)',o) or o.startswith(('FLO','UFLO')): continue
         a=[x.strip() for x in a.split(',')]; b=[x for x in a if not re.fullmatch(r'U?P\w+',x)]
         if 'IMAD' in o and any(two(x.replace('URZ','RZ')) for x in b[1:3]): same+=1            # the chip's adder is reached through the instruction called IMAD
         else: odd.append(o+' '+','.join(a))
     check('nor in what the chip really runs',len(chip)>200 and not odd,f'{len(chip)} instructions, {same} moves, adds and doublings under the name IMAD; '+'; '.join(odd[:8]))
 def model(F,N):
     from test_words import TEXT; from transformers import AutoTokenizer
-    ids=(AutoTokenizer.from_pretrained(F)(TEXT).input_ids*9)[:N]; out=[]
+    ids=(AutoTokenizer.from_pretrained(F)(TEXT).input_ids*9)[:N]; out=[]; said=[]
     for card in (True,False):
         t=time.time(); m=E.Egypt(F,maxlen=N+1,threads=int(os.environ.get('T',E.THREADS)),card=card); a=time.time()-t; m.step(ids[0]); m.reset(); t=time.time(); o=[m.step(i).copy() for i in ids]; t=time.time()-t
         print(f"{'graphics card' if card else 'processor'}: loaded in {a:.1f}s, {N/t:.2f} word-pieces/s"+(f', {m.on_card/1e9:.2f} of {m.bytes/1e9:.2f} GB on the card {m.card.why}, still on: {L.egypt5t_card_on()}' if card else ''),flush=True)
         if card: check('the card really did the work',bool(m.on_card) and L.egypt5t_card_on()==1)
+        if m.whole: print('    every layer runs on the card, nothing in between waits for the processor')
+        m.reset(); w=ids[0]; talk=[]
+        for i in range(N): w=L.egypt_next(C.byref(m.m),w,P(p(m.out))); talk.append(w)
+        said.append(talk)
         m.close(); out.append(np.array(o)); del m
+    check('and they write the same words by themselves',said[0]==said[1] and min(said[0])>=0,f'{N} words')
     check('every score is the same whole number',(out[0]==out[1]).all(),f'{int((out[0]!=out[1]).sum()):,} of {out[0].size:,} different')
 if len(sys.argv)>1: model(sys.argv[1],int(sys.argv[2]) if len(sys.argv)>2 else 40)
 else: tables(); code()

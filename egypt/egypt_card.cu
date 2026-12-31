@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <limits.h>
 #ifdef _WIN32
 #define EXPORT extern "C" __declspec(dllexport)
 #else
@@ -162,4 +163,87 @@ EXPORT const Out *card_end(void) {
     }
     return bad == cudaSuccess ? result : NULL;
 }
-EXPORT void card_close(void) { cudaFree(pool); pool = NULL; slab = used = 0; cudaFree(T); cudaFree(dout); cudaFreeHost(hq); cudaFreeHost(hout); cudaStreamDestroy(line); T = NULL; dout = NULL; hq = NULL; hout = NULL; }
+/* ---------- the small format (egypt_small.c): cells of 5 bits, each answered by one look-up in 16 prepared sums ---------- */
+typedef struct { const uint8_t *data; int32_t M, K, S, G, digits, planes, wide, low; void *card; } Small;       /* as in egypt_small.c */
+typedef struct { const u8 *cells, *scale; int S, G, planes, five, step; } SView;     /* one strip, one group, one plane = 512 bytes of table numbers (16 for each row) and 128 of signs (4 for each row) */
+typedef struct { SView v; int M, groups; } CardSmall;
+/* the same sums as prepare_cells in egypt_small.c. The inputs arrive already halved. */
+template <int FIVE> __device__ __forceinline__ void prepared(const int16_t *q, int *t) {
+    t[13] = t[14] = t[15] = 0; t[0] = 0;
+    if (FIVE) { int a = q[0], b = q[1], aa = a + a, bb = b + b; t[1] = a; t[2] = aa; t[3] = b - aa; t[4] = b - a; t[5] = b; t[6] = b + a; t[7] = b + aa; t[8] = bb - aa; t[9] = bb - a; t[10] = bb; t[11] = bb + a; t[12] = bb + aa; }
+    else { int a = q[0], b = q[1], d = q[2], e = d - b; t[1] = a; t[2] = b - a; t[3] = b; t[4] = b + a; t[5] = e - a; t[6] = e; t[7] = e + a; t[8] = d - a; t[9] = d; t[10] = d + a; e = d + b; t[11] = e - a; t[12] = e; t[13] = e + a; }
+}
+__global__ void small_prepare(const int16_t *q, int *T, int five) {
+    int c = threadIdx.x + (blockIdx.x << 7); int *t = T + ((size_t)c << 4); if (five) prepared<1>(q + ((size_t)c << 1), t); else prepared<0>(q + keep((u64)c << 1) + c, t);
+}
+template <int PL, int FIVE> __device__ __forceinline__ void strip_rows(const SView v, const int *T, const u8 *ups, i64 *Y, u32 part, u32 strips) {
+    /* a block = 8 strips over the same groups; one thread per row */
+    const u32 s = strips * 8 + (threadIdx.x >> 5), r = threadIdx.x & 31; if (s >= (u32)v.S) return;
+    int g = 0; for (u32 b = 0; b < part; b++) g += v.step; int end = g + v.step; if (end > v.G) end = v.G;
+    u64 at = 0; { u64 x = s, n = (u64)v.G; while (n) { if (n & 1) at = keep(at + x); x = keep(x << 1); n >>= 1; } } at += g;      /* strip x groups, by doubling */
+    const u8 *D = v.cells + keep(at << (PL == 2 ? 10 : 9)) + (at << (PL == 2 ? 8 : 7)), *sc = v.scale + (at << 5) + r; const int *t = T + ((size_t)g << 9); i64 sum = 0;
+    for (; g < end; g++, t += 512, sc += 32) {
+        int all = 0;
+#pragma unroll
+        for (int p = 0; p < PL; p++, D += 640) {
+            const uint4 d = ((const uint4 *)D)[r]; u32 sg = ((const u32 *)(D + 512))[r]; const u32 dw[4] = {d.x, d.y, d.z, d.w}; const int *h = t; int a = 0;
+#pragma unroll
+            for (int q = 0; q < 4; q++) { u32 w = dw[q];
+#pragma unroll
+                for (int j = 0; j < 8; j++, h += 16, w >>= 4, sg >>= 1) { int x = h[w & 15]; a += sg & 1 ? -x : x; }
+            }
+            if (p) a = keep(a << (FIVE ? 2 : 1)) + a;           /* the second digit counts 3 or 5 times */
+            all += a;
+        }
+        u32 k = *sc; int m = keep(all << 4);
+#pragma unroll
+        for (int j = 0; j < 4; j++) if ((k >> j) & 1) m = keep(m + (all << j));
+        sum += (i64)m << ((k >> 4) + ups[g]);
+    }
+    UP(Y) + ((u64)s << 5) + r, (unsigned long long)sum);
+}
+template <int PL, int FIVE> __global__ void small_rows(const SView v, const int *T, const u8 *ups, i64 *Y) { strip_rows<PL, FIVE>(v, T, ups, Y, blockIdx.x, blockIdx.y); }
+static int16_t *shq[2], *scq[2]; static u8 *shu[2], *scu[2]; static int *sT[2]; static i64 *sout, *shout; static size_t srows;
+/* groups = most groups in a strip, rows_ = most rows answered by one call */
+EXPORT int card_small_open(int groups, i64 rows_) {
+    srows = (size_t)rows_ + 256; bad = cudaSuccess;
+    for (int b = 0; b < 2; b++) {
+        TRY(cudaHostAlloc((void **)&shq[b], (size_t)groups * 192 + 256, cudaHostAllocMapped)); TRY(cudaHostGetDevicePointer((void **)&scq[b], shq[b], 0)); TRY(cudaHostAlloc((void **)&shu[b], (size_t)groups + 64, cudaHostAllocMapped)); TRY(cudaMalloc((void **)&scu[b], (size_t)groups + 64));
+        TRY(cudaMalloc((void **)&sT[b], ((size_t)groups + 4) * 2048));
+    }
+    TRY(cudaMalloc((void **)&sout, srows * 8)); TRY(cudaHostAlloc((void **)&shout, srows * 8, 0)); return bad != cudaSuccess;
+}
+EXPORT i64 card_small_size(const Small *m) { return ((i64)m->S * m->G * (32 + 640 * m->planes) + 511) & ~(i64)255; }
+EXPORT void *card_small_load(const Small *m) {
+    size_t n = (size_t)m->S * m->G, cb = n * 640 * m->planes, all = (size_t)card_small_size(m); if (all > slab - used) return NULL;
+    u8 *h = (u8 *)calloc(1, all); if (!h) return NULL; const u8 *d = m->data; u8 *sc = h + ((cb + 127) & ~(size_t)127);
+    for (size_t i = 0; i < n; i++) {
+        memcpy(sc + i * 32, d, 32); d += 32;
+        for (int c = 0; c < 32; c++) for (int p = 0; p < m->planes; p++, d += 20) {
+            u8 *o = h + (i * m->planes + p) * 640;
+            for (int r = 0; r < 32; r++) { u32 v = (d[r & 15] >> (r >> 4) * 4) & 15, g = (d[16 + (r >> 3)] >> (r & 7)) & 1; o[r * 16 + (c >> 1)] |= (u8)(v << (c & 1) * 4); o[512 + r * 4 + (c >> 3)] |= (u8)(g << (c & 7)); }
+        }
+    }
+    u8 *mem = (u8 *)pool + used; cudaError_t e = cudaMemcpy(mem, h, all, cudaMemcpyHostToDevice); free(h); if (e != cudaSuccess) return NULL; used += all;
+    CardSmall *c = (CardSmall *)calloc(1, sizeof *c); int step = m->G; while (step > 10 && (i64)m->S * ((m->G + step - 1) / step) < 1200) step = (step + 1) / 2;       /* short tables: more, shorter jobs */
+    SView v = {mem, mem + ((cb + 127) & ~(size_t)127), m->S, m->G, m->planes, m->digits == 5, step}; c->v = v; c->M = m->M; c->groups = m->G; return c;
+}
+EXPORT int16_t *card_small_in(int b) { return shq[b]; }
+EXPORT u8 *card_small_ups(int b) { return shu[b]; }
+EXPORT void card_small_begin(int n, void *const *h) {
+    size_t at = 0; for (int i = 0; i < n; i++) at += (size_t)((CardSmall *)h[i])->v.S * 32; TRY(cudaMemsetAsync(sout, 0, at * 8, line));
+    for (int b = 0; b < 2; b++) { int G = 0; for (int i = 0; i < n; i++) if (((CardSmall *)h[i])->v.five == b) G = ((CardSmall *)h[i])->groups; if (!G) continue;
+        TRY(cudaMemcpyAsync(scu[b], shu[b], G, cudaMemcpyHostToDevice, line)); small_prepare<<<(G * 32 + 127) / 128, 128, 0, line>>>(scq[b], sT[b], b); TRY(cudaGetLastError()); }
+    at = 0;
+    for (int i = 0; i < n; i++) {
+        SView v = ((CardSmall *)h[i])->v; dim3 grid((v.G + v.step - 1) / v.step, (v.S + 7) / 8); int b = v.five;
+        if (b) { if (v.planes == 2) small_rows<2, 1><<<grid, 256, 0, line>>>(v, sT[b], scu[b], sout + at); else small_rows<1, 1><<<grid, 256, 0, line>>>(v, sT[b], scu[b], sout + at); }
+        else { if (v.planes == 2) small_rows<2, 0><<<grid, 256, 0, line>>>(v, sT[b], scu[b], sout + at); else small_rows<1, 0><<<grid, 256, 0, line>>>(v, sT[b], scu[b], sout + at); }
+        TRY(cudaGetLastError()); at += (size_t)v.S * 32;
+    }
+    TRY(cudaMemcpyAsync(shout, sout, at * 8, cudaMemcpyDeviceToHost, line));
+}
+EXPORT const i64 *card_small_end(void) { TRY(cudaStreamSynchronize(line)); return bad == cudaSuccess ? shout : NULL; }
+static void small_close(void) { for (int b = 0; b < 2; b++) { if (shq[b]) { cudaFreeHost(shq[b]); cudaFreeHost(shu[b]); cudaFree(scu[b]); cudaFree(sT[b]); } shq[b] = NULL; } if (sout) { cudaFree(sout); cudaFreeHost(shout); } sout = NULL; }
+#include "egypt_card_model.h"
+EXPORT void card_close(void) { model_close(); small_close(); cudaFree(pool); pool = NULL; slab = used = 0; cudaFree(T); cudaFree(dout); cudaFreeHost(hq); cudaFreeHost(hout); cudaStreamDestroy(line); T = NULL; dout = NULL; hq = NULL; hout = NULL; }
