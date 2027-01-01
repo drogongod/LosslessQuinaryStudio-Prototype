@@ -45,3 +45,7 @@ jobs:
       - shell: cmd
         working-directory: a folder/studio
         run: Install.bat < nul
+      - name: The ready-to-run program, without the Python above
+        shell: cmd
+        working-directory: a folder/studio
+        run: set "PATH=C:\Windows\System32;C:\Windows" && studio-tool.exe tests\test_quick.py

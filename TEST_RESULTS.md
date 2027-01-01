@@ -1,6 +1,6 @@
-# Test results (version 1.1)
+# Test results (version 1.2)
 
-Run on 2026-12-31. Unless it says otherwise, on one laptop: Intel i9-13980HX, 32 GB RAM, NVIDIA RTX 4090 Laptop (16 GB), Windows 11. Every test can be repeated with the commands shown.
+Run on 2026-12-31 and 2027-01-01. Unless it says otherwise, on one laptop: Intel i9-13980HX, 32 GB RAM, NVIDIA RTX 4090 Laptop (16 GB), Windows 11. Every test can be repeated with the commands shown.
 
 **A word-piece** (token) is about three quarters of a word.
 
@@ -56,27 +56,65 @@ Gemma 4 12B, uncensored (`spellbreak/gemma-4-12B-it-uncensored`). 32 chats of 60
 |---|---|---|---|
 | Original (16 bits) | 23.92 GB | 100% | 3.115 |
 | GGUF Q4_K_M | 7.37 GB | 85.4% | 3.46 |
+| Small with sleep (see below) | 5.31 GB | 83.5% | 3.56 |
 | GGUF Q3_K_M, tuned | 6.07 GB | 83.0% | 3.64 |
 | **Small: two ternary digits** | **5.31 GB** | **81.4%** | **4.18** |
 | GGUF Q3_K_M, plain | 6.07 GB | 77.0% | 4.71 |
+| **Tiny with sleep (new in 1.2)** | **4.22 GB** | **73.4%** | **5.45** |
 | GGUF Q2_K, tuned | 4.81 GB | 69.8% | 5.88 |
-| **Tiny: one base-5 digit** | **4.22 GB** | **67.9%** | **7.29** |
+| Tiny without sleep | 4.22 GB | 67.9% | 7.29 |
 | GGUF Q2_K, plain | 4.81 GB | 30.8% | 128 |
 | One ternary digit (not offered) | 3.03 GB | 31.5% | 190 |
 
-- *Tuned* means made with an importance matrix, as most published GGUF files are. Ours learned from 72 chats of the same collection as the test chats (other chats); the GGUF importance matrix was made from the same 72. All chats were written by a local Gemma 4, so this measures ordinary conversation in its own style, not knowledge or reasoning.
+- *Tuned* means made with an importance matrix, as most published GGUF files are. Ours learned from 72 chats of the same collection as the test chats (other chats); the GGUF importance matrix was made from the same 72. The versions with sleep had 89 chats: 77 to practise on and 12 to decide what is kept. So they had a little more to learn from than the GGUF files. All chats were written by a local Gemma 4, so this measures ordinary conversation in its own style, not knowledge or reasoning.
 - Small and Tiny were scored in this engine. The GGUF files were scored by putting their weights into the original model in PyTorch, so their own engine's rounding is not included. Doing that with ours gives the same numbers (81.4% and 67.9%).
-- **Six everyday questions in the app** (a sum, some code, advice, remembering a name and a number, a story): Small got all of them right. Tiny got the sum and the memory question right, but went round in circles in the comments of its code and did not finish it.
+- **Small with sleep** was made with the same method while it was still a separate trial, not with the finished 1.2 window.
+- **Six everyday questions in the app** (a sum, some code, advice, remembering a name and a number, a story; asked of the 1.1 versions, without sleep): Small got all of them right. Tiny got the sum and the memory question right, but went round in circles in the comments of its code and did not finish it.
 - **One ternary digit** writes gibberish without extra training, so the program does not offer it.
 - The yardstick is the original calculated the usual way, in 16 bits, which rounds a little itself. So even an exact copy scores just under 100%: Lossless Qwen3-1.7B gets 98.4% on 3 of the chats.
-- **Small models suffer more.** Qwen3-1.7B as Small keeps 79% of the next words (12 of the chats). As Tiny it is too rough: told "My name is Sam", it answered "I'm Sam" when asked for the name.
+- **Small models suffer more, and sleep helps them more.** Qwen3-1.7B on all 32 chats (original: perplexity 17.19):
+
+| Qwen3-1.7B | Size | Same next word | Perplexity |
+|---|---|---|---|
+| Small, without sleep | 0.82 GB | 80.0% | 21.43 |
+| Small, with sleep | 0.82 GB | 85.6% | 16.66 |
+| Tiny, without sleep | 0.66 GB | 66.3% | 20.38 |
+| Tiny, with sleep | 0.66 GB | 77.0% | 17.41 |
+
+Told "My name is Sam", Tiny without sleep answered "I'm Sam" when asked for the name. With sleep it says "Your name is Sam." That is one question, not proof that a 1.7B Tiny is good enough for your use.
 
 ```
 python tests/test_quality.py original ORIGINAL_FOLDER original.npz
 python tests/test_quality.py CONVERTED_FOLDER original.npz
 ```
 
-**Memory in long talks.** Told a name and a pet's name at the start, Lossless and Small 12B still knew both after about 3,000 word-pieces, and Qwen3-1.7B Lossless after passing the 8,192 limit. Tiny did too, once, in a talk of the same length. Asked one fact at each of five distances up to 1,850, Small got all five and Tiny four (it said "Worwich" for Norwich).
+### Exact lists
+
+Each list was asked for once, and a program marked the answer. *Wrong* counts numbers that do not belong in the list. Gemma 4 12B:
+
+| List | Small | Small with sleep | Tiny without sleep | Tiny with sleep |
+|---|---|---|---|---|
+| All six, 1,042 numbers: right | 937 | 870 | 232 | 216 |
+| All six: wrong | 199 | 76 | 1,076 | 83 |
+
+Tiny with sleep, list by list:
+
+| List | Right | Wrong | Said twice |
+|---|---|---|---|
+| Primes to 100 | 20 of 25 | 0 | 0 |
+| Primes to 1,000 | 85 of 168 | 17 | 0 |
+| Primes to 5,000 | 52 of 669 | 5 | 99 |
+| Primes from 7,000 to 7,300 | 0 of 30 | 16 | 65 |
+| Squares to 2,500 | 29 of 50 | 12 | 0 |
+| Counting by 7 to 700 | 30 of 100 | 33 | 0 |
+
+- **Do not use Tiny for exact lists.** Sleep made it say far fewer wrong numbers, not more right ones.
+- **Luck plays a part.** Another Tiny, made by the trial version of the same method, scored almost the same on the chats and got 340 right and 572 wrong here.
+- Sleep cost Small some of the longest lists, so it is off for Small unless you choose it.
+
+`python tests/test_lists.py CONVERTED_FOLDER`
+
+**Memory in long talks.** (Without sleep.) Told a name and a pet's name at the start, Lossless and Small 12B still knew both after about 3,000 word-pieces, and Qwen3-1.7B Lossless after passing the 8,192 limit. Tiny did too, once, in a talk of the same length. Asked one fact at each of five distances up to 1,850, Small got all five and Tiny four (it said "Worwich" for Norwich).
 
 `python tests/test_talk.py CONVERTED_FOLDER [--card] [--short] [--long]`
 
@@ -89,7 +127,7 @@ One answer of 200 word-pieces. Energy is everything the processor chip and the g
 | Original, llama.cpp, 31 of 48 layers on the card | 6.4 | 20.7 | 13.1 |
 | **Lossless**, card, word table on the processor | **10.6** | 19.5 | 14.9 |
 | **Small**, card | **41** | 4.1 | 3.0 |
-| **Tiny**, card | **46** | 3.6 | 2.4 |
+| **Tiny**, card (sleep changes neither size nor engine) | **46** | 3.6 | 2.4 |
 | GGUF Q4_K_M, llama.cpp, card | 59 | 3.5 | 2.7 |
 | GGUF Q3_K_M, llama.cpp, card | 67 | 3.1 | 2.3 |
 | GGUF Q2_K, llama.cpp, card | 78 | 2.5 | 1.7 |
@@ -144,8 +182,12 @@ Every change is built, installed and tested on two clean GitHub machines, one Wi
 
 For 1.1 this was repeated on clean Windows and Linux machines, and both also made Small and Tiny versions of tiny made-up models and compared them. Newer compilers there folded a few additions back into multiplies; the test caught it and the code now prevents it.
 
+For 1.2 the ready-to-run program was started on the author's laptop with no Python to be found, and GitHub's clean Windows machine does the same with the published zip.
+
 ## 8. What has not been tested
 
+- Sleep on any card but the one above, and on Linux.
+- The energy and speed of a version with sleep: the file has the same size and runs the same way, so the 1.1 figures are shown.
 - How well the models follow very long talks beyond simple recall, or standard benchmark suites such as MMLU.
 - Energy at the wall socket, and on any other computer.
 - **Add Small and Tiny.bat** on a clean computer, and making Small and Tiny from a real model on Linux. The converter itself was tested with PyTorch 2.5.1 on Windows.

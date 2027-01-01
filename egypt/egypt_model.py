@@ -260,7 +260,7 @@ def convert(src,dst,log=print):
         if os.path.exists(half): os.remove(half)
         raise
     b=finish(src,dst)
-    log(f'Done. {size/1e9:.2f} GB became {b/1e9:.2f} GB ({b/size*100:.0f}%). Every weight matches the original exactly.'); return b
+    log(f'Done. {size/1e9:.2f} GB became {b/1e9:.2f} GB ({b/size*100:.0f}%). Every weight matches the original exactly. You have a lossless one-to-one conversion.'); return b
 
 def write(names,T,spare,path,log):
     """Pack every part into one file (layout: see FORMAT.md)."""
@@ -301,7 +301,7 @@ def check(path):
 if __name__=='__main__':
     sys.stdout.reconfigure(encoding='utf-8',errors='replace')
     if len(sys.argv)==4 and sys.argv[1]=='convert': convert(sys.argv[2],sys.argv[3])
-    elif len(sys.argv)==4 and sys.argv[1] in ('small','tiny'): import egypt_shrink; egypt_shrink.shrink(sys.argv[2],sys.argv[3],sys.argv[1])
+    elif len(sys.argv) in (4,5) and sys.argv[1] in ('small','tiny') and sys.argv[4:] in ([],['--sleep'],['--no-sleep']): import egypt_shrink; egypt_shrink.shrink(sys.argv[2],sys.argv[3],sys.argv[1],sleep='--no-sleep' not in sys.argv and ('--sleep' in sys.argv or sys.argv[1]=='tiny'))
     elif len(sys.argv)==3 and sys.argv[1]=='check': print('PASS',check(sys.argv[2]+'/'+NAME),'parts are intact, bit for bit')
     elif len(sys.argv)==3 and sys.argv[1]=='launchers': launchers(sys.argv[2]); print('ok')
-    else: print('egypt_model.py convert MODEL_FOLDER NEW_FOLDER   losslessly convert a Qwen3 or Gemma 4 model\negypt_model.py small MODEL_FOLDER NEW_FOLDER     lossy, two ternary digits a weight (needs PyTorch)\negypt_model.py tiny MODEL_FOLDER NEW_FOLDER      lossy, one base-5 digit a weight (needs PyTorch)\negypt_model.py check FOLDER                  check that a converted model is intact\negypt_model.py launchers FOLDER              write double-click chat files into its folder (Windows)')
+    else: print('egypt_model.py convert MODEL_FOLDER NEW_FOLDER   losslessly convert a Qwen3 or Gemma 4 model\negypt_model.py small MODEL_FOLDER NEW_FOLDER     lossy, two ternary digits a weight (needs PyTorch)\negypt_model.py tiny MODEL_FOLDER NEW_FOLDER      lossy, one base-5 digit a weight (needs PyTorch)\n    add --sleep or --no-sleep: practise being the original afterwards. Tiny sleeps unless told not to, Small only when asked\negypt_model.py check FOLDER                  check that a converted model is intact\negypt_model.py launchers FOLDER              write double-click chat files into its folder (Windows)')

@@ -12,7 +12,7 @@ By Jonathan David Wint. Free for noncommercial use; [making money with it needs 
 > - **This does not work with llama.cpp, Ollama, LM Studio, vLLM or Transformers.** The `.egypt5` files are a new format, and today only this program runs them. If you want to add support somewhere else, the format is written down in [FORMAT.md](FORMAT.md).
 > - **Lossless is not quantization; Small and Tiny are.** Lossless gives every bit back. Small and Tiny round most of each weight away, and the table below shows what that costs.
 > - **It is not the fastest engine.** On the same card, llama.cpp runs its small files faster and with a little less energy than this runs Small. The table says by how much.
-> - **It is young.** Version 1.1. The speeds and the graphics card come from one laptop and two models; clean Windows and Linux machines test the processor engine on every change. Bug reports are welcome.
+> - **It is young.** Version 1.2. The speeds and the graphics card come from one laptop and two models; clean Windows and Linux machines test the processor engine on every change. Bug reports are welcome.
 
 ## What you get
 
@@ -26,11 +26,12 @@ One model, three sizes. This is Gemma 4 12B, uncensored (`spellbreak/gemma-4-12B
 | GGUF Q3_K_M, tuned | 6.1 GB | 83.0% | 67 | 3.1 J |
 | **Small** (lossy, two ternary digits) | **5.3 GB** | 81.4% | **41** | 4.1 J |
 | GGUF Q2_K, tuned | 4.8 GB | 69.8% | 78 | 2.5 J |
-| **Tiny** (lossy, one base-5 digit) | **4.2 GB** | 67.9% | **46** | 3.6 J |
+| **Tiny** (lossy, one base-5 digit, slept) | **4.2 GB** | 73.4% | **46** | 3.6 J |
 
 - **Lossless** fits all 48 layers of the 12B on a 16 GB card; the word table (1.3 GB) stays with the processor. It is faster than the original in llama.cpp here because the original does not fit. The energy is about the same: call it a tie.
 - **Small** is for speed. It is smaller than the 3-bit GGUF and close to it, and it stays coherent.
-- **Tiny** is for the least memory. It answers simple questions well, but it can go round in circles, for example on code. Use it with large models only: on a 1.7B it was too rough to be useful.
+- **Tiny** is for the least memory. It is for casual talk and simple questions. **Do not trust it with exact lists, arithmetic or code:** asked for the primes up to 5,000 it gave 52 of the 669 and then went round in circles. [All the lists](TEST_RESULTS.md#exact-lists). On a small model it is rougher still.
+- **New in 1.2: sleep.** Tiny now practises being the original after the rounding, at the same size. Without sleep it keeps 67.9% of the next words, with sleep 73.4%.
 - Word-pieces are tokens; energy is the whole processor chip plus the whole card. How it was measured: [TEST_RESULTS.md](TEST_RESULTS.md).
 
 A small model, Qwen3-1.7B (original 4.06 GB: 129 a second, 1.26 J in llama.cpp): **Lossless** 2.32 GB, 71 a second, 2.5 J; **Small** 0.82 GB, 135 a second, 1.05 J. When the original already fits on your card, Lossless saves memory, not time or energy.
@@ -46,10 +47,12 @@ All tests, the commands to repeat them, and what has *not* been tested: **[TEST_
 
 ## Install (Windows)
 
-1. Install [Python](https://www.python.org/downloads/) 3.10 or newer. Tick **Add python.exe to PATH**.
-2. Download the **windows.zip** from [Releases](https://github.com/drogongod/LosslessQuinaryStudio-Prototype/releases) and unpack it. (The green *Code* button gives you the source without the ready-built engine.)
-3. Double-click **Install.bat**. It sets everything up inside that folder and tests the engine on your computer.
-4. Double-click **Start Studio.bat**.
+1. Download the **windows.zip** from [Releases](https://github.com/drogongod/LosslessQuinaryStudio-Prototype/releases) and unpack it. (The green *Code* button gives you the source without the ready-built program.)
+2. Double-click **LosslessQuinaryStudio.exe**. That is all you need to chat and to make Lossless copies. Windows may warn about an unknown publisher: the program is not signed.
+
+**To make Small and Tiny copies** you also need [Python](https://www.python.org/downloads/) 3.10 or newer, with **Add python.exe to PATH** ticked. Double-click **Install.bat**, then **Add Small and Tiny.bat** (about 3 GB).
+
+The zip also holds all the source code. If you would rather not run an .exe, use `Install.bat` and then `Start Studio.bat`: the same program, run from the source with your own Python.
 
 **You need:** a processor with AVX2 (most since 2013 to 2015), and free memory a little larger than the converted file. The graphics card is optional: NVIDIA RTX 20 series or newer with a current driver.
 
@@ -76,13 +79,15 @@ Making Small and Tiny also needs PyTorch: `.venv/bin/python -m pip install torch
 ![The Convert tab](docs/convert.png)
 
 - *Lossless* works right away. Every weight is checked against the original before the program says *Done*.
-- *Small* and *Tiny* first need PyTorch: double-click **Add Small and Tiny.bat** once (about 3 GB). For a 12B it took 17 minutes on the laptop's card (it used about 10 GB of it). Without an NVIDIA card it can take very long. **Running** a finished Small or Tiny model needs none of this.
+- *Small* and *Tiny* first need Python and PyTorch: double-click **Install.bat** and then **Add Small and Tiny.bat** once (about 3 GB). For a 12B it took 17 minutes on the laptop's card, and 34 with sleep. Without an NVIDIA card it can take very long. **Running** a finished Small or Tiny model needs none of this.
+- **Sleep.** After the rounding, a Small or Tiny model can practise being the original. The file stays exactly as big. It is on for Tiny and it needs an NVIDIA card. For Small it is a choice, and off unless you tick it: it made Small talk more like the original, but get a few more long lists wrong. Untick *Let it sleep* to skip it. Lossless never sleeps: it is an exact copy and stays one.
 
 Without the window:
 ```bat
 .venv\Scripts\python egypt\egypt_model.py convert MODEL_FOLDER NEW_FOLDER
 .venv\Scripts\python egypt\egypt_model.py small MODEL_FOLDER NEW_FOLDER
 .venv\Scripts\python egypt\egypt_model.py tiny MODEL_FOLDER NEW_FOLDER
+rem add --sleep or --no-sleep to small or tiny
 .venv\Scripts\python egypt\egypt_model.py check NEW_FOLDER
 .venv\Scripts\python egypt\egypt_chat.py NEW_FOLDER --card
 ```
@@ -102,7 +107,9 @@ Ordinary compression does badly on model weights, and memory that has to be unpa
 
 The result is about 10.8 bits a weight. The information in 16-bit weights has a floor near 10.5 bits, so there is little left to gain without losing something.
 
-**Small and Tiny** do lose something, in the same math: a weight becomes two ternary digits (-4 to 4) or one base-5 digit (-2 to 2), and three ternary or two base-5 digits share one look-up. Two things keep the model coherent. Whatever a weight loses in the rounding *spills over* to the weights after it, so the errors cancel where it matters. And to know where it matters, the converter lets the model read 72 ordinary chats first.
+**Small and Tiny** do lose something, in the same math: a weight becomes two ternary digits (-4 to 4) or one base-5 digit (-2 to 2), and three ternary or two base-5 digits share one look-up. Two things keep the model coherent. Whatever a weight loses in the rounding *spills over* to the weights after it, so the errors cancel where it matters. And to know where it matters, the converter lets the model read 72 ordinary chats first (with sleep up to 136; Gemma 4 had 89 long enough).
+
+**Sleep** has two parts. In the *nap*, each layer practises giving the original layer's answer. In the *healing sleep*, the last layers practise together, with the next word as the judge. Only the digits may move, so the file does not grow. Each digit keeps a small leftover: pushes collect there, and when half a step has built up, the digit moves one step. That takes one extra byte a weight where the usual way needs twelve, which is what lets a 12B practise on a 16 GB card. A change is kept only if chats it did not practise on get better.
 
 ## What is in here
 
@@ -110,6 +117,7 @@ The result is about 10.8 bits a weight. The information in 16-bit weights has a 
 |---|---|
 | `studio.py` | the window |
 | `egypt/` | the engine: C for the processor, CUDA for the card, and the converters |
+| `app/` | how the .exe files are made |
 | `tests/` | every test in [TEST_RESULTS.md](TEST_RESULTS.md) |
 | [FORMAT.md](FORMAT.md) | the file format, for people who want to support it elsewhere |
 | [FINDINGS.md](FINDINGS.md) | the research notes: what was tried, measured and rejected |
@@ -122,6 +130,7 @@ Building the engine yourself: `egypt\build.bat` needs gcc (MinGW-w64), and for t
 
 | It says | Do this |
 |---|---|
+| Windows protected your PC | The program is not signed. *More info*, then *Run anyway*, or run it from the source with `Install.bat` |
 | Python was not found | Install Python with **Add python.exe to PATH** ticked, then run `Install.bat` again |
 | The engine is missing | You have the source; get `windows.zip` from Releases |
 | No usable NVIDIA graphics card | Update the NVIDIA driver, or choose *Processor*. The answers are the same |

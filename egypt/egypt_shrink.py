@@ -26,13 +26,15 @@ def best_scale(W,w,m):
 def storable(s,top):
     """The nearest scale the file can hold: 16 to 31 sixteenths times one of 16 doublings."""
     hi=math.floor(math.log2(top)); e=torch.floor(torch.log2(s)).clamp(hi-15,hi); return torch.round(s/2**e*16).clamp(16,31)/16*2**e
-def few_digits(W,H,levels):
-    """W: table, H: how its inputs move together (None: all columns alike). -> rounded table, whole numbers, scales"""
+def few_digits(W,H,levels,rest=False):
+    """W: table, H: how its inputs move together (None: all columns alike). -> rounded table, whole numbers, scales.
+    rest: also give back what every weight was, counted in its own steps, just before it was rounded (egypt_sleep.py starts from there)"""
     W=W.float().clone(); D=W.device; m=(levels-1)//2; n=W.shape[1]; g=width(levels); Q=torch.zeros_like(W); K=torch.zeros_like(W,dtype=torch.int8); scales=[]
     top=best_scale(W[:,:g],torch.ones(1,min(g,n),device=D),m).max().item()*2
     if H is None:
         for a in range(0,n,g): x=W[:,a:a+g]; s=storable(best_scale(x,torch.ones(1,x.shape[1],device=D),m),top); k=torch.round(x/s).clamp(-m,m); K[:,a:a+g]=k; scales.append(s); Q[:,a:a+g]=k*s
         return Q,K,torch.cat(scales,1)
+    R=torch.zeros_like(W) if rest else None
     d=H.diagonal(); d[d<=0]=1; matter=d.clone(); damp=.01*d.mean()
     while True:
         d+=damp; U,bad=torch.linalg.cholesky_ex(H)
@@ -42,9 +44,11 @@ def few_digits(W,H,levels):
     for a in range(0,n,g):
         b=min(a+g,n); x=W[:,a:b]; s=storable(best_scale(x,matter[a:b][None],m),top); scales.append(s); u=U[a:b,a:b]; spill=torch.zeros_like(x)
         for j in range(b-a):
-            q=torch.round(x[:,j:j+1]/s).clamp(-m,m); K[:,a+j]=q[:,0]; q=q*s; Q[:,a+j]=q[:,0]; e=(x[:,j]-q[:,0])/u[j,j]; spill[:,j]=e; x[:,j:]-=e[:,None]*u[j,j:][None]
+            at=x[:,j:j+1]/s; q=torch.round(at).clamp(-m,m); K[:,a+j]=q[:,0]; q=q*s
+            if rest: R[:,a+j]=at[:,0]
+            Q[:,a+j]=q[:,0]; e=(x[:,j]-q[:,0])/u[j,j]; spill[:,j]=e; x[:,j:]-=e[:,None]*u[j,j:][None]
         W[:,b:]-=spill@U[a:b,b:]                                 # nothing is wasted: the rest goes to the columns after it
-    return Q,K,torch.cat(scales,1)
+    return (Q,K,torch.cat(scales,1),R) if rest else (Q,K,torch.cat(scales,1))
 
 # ---- the model, one layer in memory at a time ----
 class Stub(nn.Module if torch else object):
@@ -115,15 +119,18 @@ def tables(src,names,D,T,mode,log,ids=None,keep=None):
     if 'lm_head.weight' in T and not S.twice(names,T):           # an output table of its own: finer digits, like the word table
         B.embed_tokens=None; W=get('lm_head.weight'); x=norm(X).flatten(0,-2).float(); H=x.T@x/len(x); yield rounded('lm_head.weight',W,H,WORDS)
 
-def shrink(src,dst,mode,log=print,ids=None,keep=None):
+def shrink(src,dst,mode,log=print,ids=None,keep=None,sleep=False):
+    """sleep: practise being the original after the rounding (egypt_sleep.py). The same size, closer to the original, and it takes longer."""
     if torch is None: raise SystemExit(NEED)
     src,dst,half,D,T,N,names,_=E.examine(src,dst,.4); size=sum(os.path.getsize(src+'/'+f) for f in os.listdir(src) if f.endswith('.safetensors')); t=time.time()
     log(f'Making the {mode.capitalize()} version: {MODES[mode][1]} a weight. This is LOSSY: most of each weight is rounded away.')
+    if sleep and not torch.cuda.is_available(): log('Sleep needs an NVIDIA graphics card. This copy is made without it.'); sleep=False
+    if sleep: import egypt_sleep; log('With sleep: after the rounding it practises being the original. The size stays the same. For a 12B model this adds about 20 minutes on a fast card.')
     try:
-        with torch.no_grad(): S.write(half,D,T,N,names,tables(src,names,D,T,mode,log,ids,keep))
+        with torch.no_grad(): S.write(half,D,T,N,names,egypt_sleep.tables(src,names,D,T,mode,log,ids) if sleep else tables(src,names,D,T,mode,log,ids,keep))
         log('Checking the finished file...'); E.check(half); os.replace(half,dst+'/'+E.NAME)
     except BaseException as e:
         if os.path.exists(half): os.remove(half)
-        if isinstance(e,torch.cuda.OutOfMemoryError): raise SystemExit('the graphics card has too little free memory for this model. Close other programs that use it and try again.')
+        if isinstance(e,torch.cuda.OutOfMemoryError): raise SystemExit('the graphics card has too little free memory for this model. Close other programs that use it and try again.'+(' Or turn sleep off: that needs less.' if sleep else ''))
         raise
     b=E.finish(src,dst); log(f'Done in {(time.time()-t)/60:.0f} minutes. {size/1e9:.2f} GB became {b/1e9:.2f} GB ({b/size*100:.0f}%). This copy is lossy; keep the original or a lossless copy if you need the exact weights.'); return b

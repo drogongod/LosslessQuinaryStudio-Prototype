@@ -18,7 +18,8 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(ROOT, 'egypt')
 EXT = '.dll' if os.name == 'nt' else '.so'
 QUIET = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-VERSION = '1.1.0'
+VERSION = '1.2.0'
+FROZEN = getattr(sys, 'frozen', False)     # started from LosslessQuinaryStudio.exe, which brings its own Python
 HOME = 'https://github.com/drogongod/LosslessQuinaryStudio-Prototype'
 ABOUT = f'''LosslessQuinaryStudio {VERSION}
 Copyright (c) Jonathan David Wint
@@ -27,7 +28,10 @@ What it does
 Makes a smaller copy of a language model and runs it straight from that copy, on an ordinary processor or on an NVIDIA graphics card, with no multiplication. You choose how small:
    Lossless: every bit of the original is kept, in base 5. The free lunch.
    Small: LOSSY. Two ternary digits for each weight, about a fifth of the size. Fast, and still close to the original.
-   Tiny: LOSSY. One base-5 digit for each weight. The smallest and fastest, and it makes more mistakes.
+   Tiny: LOSSY. One base-5 digit for each weight. The smallest and fastest, and it makes more mistakes. Do not trust it with exact lists or arithmetic.
+
+Sleep
+After the rounding, a Small or Tiny model can sleep: layer by layer it practises giving the original's answers, and then its last layers practise together. The file stays exactly as big. Tiny sleeps unless you turn it off; for Small it is a choice. It needs an NVIDIA card. Lossless never sleeps: it is an exact copy and stays one.
 
 What it is not
 The .egypt5 files it makes are a new format. They do NOT open in llama.cpp, Ollama, LM Studio, vLLM or Transformers. Only this program runs them today. The format is described in FORMAT.md.
@@ -47,6 +51,14 @@ KINDS = (   # command, name, what it means
     ('tiny', 'Tiny', 'lossy: the smallest and fastest, makes more mistakes'))
 
 
+def python(lossy=False):
+    """The program that runs the scripts. Making Small and Tiny needs PyTorch, which the .exe does not bring: Install.bat and Add Small and Tiny.bat put it in .venv."""
+    if not FROZEN:
+        return sys.executable
+    own = os.path.join(ROOT, '.venv', 'Scripts', 'python.exe')
+    return own if lossy and os.path.exists(own) else os.path.join(ROOT, 'studio-tool.exe')
+
+
 def built(name):
     return os.path.exists(os.path.join(ENGINE, name + EXT))
 
@@ -59,6 +71,7 @@ class Studio:
         self.chat = None                   # running chat program
         self.source, self.target, self.model = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.kind = tk.StringVar(value='convert')
+        self.sleep = tk.BooleanVar(value=False)
         self.where = tk.StringVar(value='--card' if built('egypt_card') else '--cpu')
         self.tabs = ttk.Notebook(root)
         self.tabs.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
@@ -95,10 +108,16 @@ class Studio:
         ttk.Label(page, foreground='#555', text='Works with Qwen3 and Gemma 4 models in .safetensors format, stored as BF16 (the usual download). Not GGUF. '
                   'Small and Tiny also need PyTorch (run "Add Small and Tiny.bat" once) and, for large models, an NVIDIA card.', wraplength=820).grid(row=4, column=0, columnspan=3, sticky=tk.W, pady=6)
         kinds = ttk.Frame(page)
+        kinds.columnconfigure(1, weight=1)
         kinds.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(6, 0))
         for i, (value, name, meaning) in enumerate(KINDS):
             ttk.Radiobutton(kinds, text=name, variable=self.kind, value=value, command=self._kind_changed).grid(row=i, column=0, sticky=tk.W, padx=(0, 10))
             ttk.Label(kinds, text=meaning, foreground='#555').grid(row=i, column=1, sticky=tk.W)
+        nap = ttk.Frame(kinds)             # on its own, so its long line does not push the descriptions aside
+        nap.grid(row=len(KINDS), column=0, columnspan=2, sticky=tk.W, pady=(4, 0))
+        self.sleep_box = ttk.Checkbutton(nap, variable=self.sleep, state=tk.DISABLED, text='Let it sleep')
+        self.sleep_box.pack(side=tk.LEFT)
+        ttk.Label(nap, text='it practises being the original: same size, closer to the original.\nNeeds an NVIDIA card. About 20 minutes more for a 12B model on a fast card', foreground='#555').pack(side=tk.LEFT, padx=(8, 0))
         row = ttk.Frame(page)
         row.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(0, 8))
         self.go = ttk.Button(row, text='Convert and check every weight', command=self.convert)
@@ -160,9 +179,9 @@ class Studio:
         self.put(box, f'The engine is missing. Download the ready-to-run zip from {HOME}/releases, or build it yourself: see README.md.\n')
         return False
 
-    def _start(self, kind, *args, talk=False):
+    def _start(self, kind, *args, talk=False, lossy=False):
         """Run one of the engine programs and pass its lines to the window."""
-        program = subprocess.Popen([sys.executable, '-u', *args], stdin=subprocess.PIPE if talk else subprocess.DEVNULL,
+        program = subprocess.Popen([python(lossy), '-u', *args], stdin=subprocess.PIPE if talk else subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace',
                                    env=dict(os.environ, PYTHONIOENCODING='utf-8'), creationflags=QUIET)
         errors = []
@@ -181,6 +200,9 @@ class Studio:
 
     # ---------- converting ----------
     def _kind_changed(self):
+        """Tiny sleeps unless told not to, Small only when asked, and Lossless never: it stays an exact copy."""
+        self.sleep.set(self.kind.get() == 'tiny')
+        self.sleep_box.config(state=tk.DISABLED if self.kind.get() == 'convert' else tk.NORMAL)
         self.go.config(text='Convert and check every weight' if self.kind.get() == 'convert' else 'Make the lossy copy')
 
     def convert(self):
@@ -196,7 +218,8 @@ class Studio:
         self.job_target = target
         self.job_half = os.path.join(target, 'model.egypt5.part')
         self.job_cancelled = False
-        self.job = self._start('convert', os.path.join(ENGINE, 'egypt_model.py'), self.kind.get(), source, target)
+        sleep = [] if self.kind.get() == 'convert' else ['--sleep' if self.sleep.get() else '--no-sleep']
+        self.job = self._start('convert', os.path.join(ENGINE, 'egypt_model.py'), self.kind.get(), source, target, *sleep, lossy=bool(sleep))
 
     def stop_convert(self):
         if self.job:
@@ -229,8 +252,14 @@ class Studio:
             self.progress['value'] = 90 * int(part[1]) / int(part[2])
             self.left.config(text=part[3] or '')
         else:
-            if line.startswith('Checking'):
-                self.progress['value'] = 92
+            night = re.match(r'\s*night (\d+) of (\d+)', line)
+            if line.startswith('The healing sleep'):
+                self.left.config(text='the healing sleep')
+            elif night:
+                self.progress['value'] = 90 + 5 * int(night[1]) / int(night[2])
+            elif line.startswith('Checking'):
+                self.progress['value'] = 96
+                self.left.config(text='')
             self.put(self.convert_log, line + '\n')
 
     # ---------- chatting ----------

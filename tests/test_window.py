@@ -10,13 +10,16 @@ def wait(name,f,s):
     while time.time()<e and not f(): r.update(); time.sleep(.02)
     ok=bool(f()); print('PASS' if ok else 'FAIL',name,flush=True); bad.extend([] if ok else [name])
 def clear(box): box.config(state=tk.NORMAL); box.delete('1.0',tk.END); box.config(state=tk.DISABLED)
+on=[]
+for k in ('convert','small','tiny'): t.kind.set(k); t._kind_changed(); on.append((t.sleep.get(),str(t.sleep_box['state'])))
+wait('sleep: never for Lossless, a choice for Small, on for Tiny',lambda:on==[(False,'disabled'),(False,'normal'),(True,'normal')],1); t.kind.set(kind); t._kind_changed()
 L=t.convert_log; t.convert(); wait('asks for both folders',lambda:'Choose both' in text(L),2)
 t.source.set(src); t.target.set(src); t.convert(); wait('refuses to write into the original',lambda:'not empty' in text(L) and not t.job,30)
 t.toggle(); wait('explains a missing model',lambda:'no model.egypt5' in text(t.talk),2)
 if not os.path.exists(dst+'/model.egypt5'):
     half=dst+'/model.egypt5.part'; t.target.set(dst); clear(L); t.convert(); wait('conversion starts',lambda:os.path.exists(half) and t.progress['value']>1,60); t.stop_convert()
     wait('cancel stops it and cleans up',lambda:'Cancelled' in text(L) and not t.job and not os.path.exists(half),20)
-    a=time.time(); t.convert(); wait('converts after the cancel',lambda:('Every weight matches' if kind=='convert' else 'This copy is lossy') in text(L) and not t.job,900); print(f'    {time.time()-a:.0f}s'); print(text(L).strip())
+    a=time.time(); t.convert(); wait('converts after the cancel',lambda:('a lossless one-to-one conversion' if kind=='convert' else 'This copy is lossy') in text(L) and not t.job,2400); print(f'    {time.time()-a:.0f}s'); print(text(L).strip())
     wait('offers the new model for chat',lambda:t.model.get()==dst,2)
 t.model.set(dst); done=lambda n:text(t.talk).count('a second)')>=n and str(t.send_button['state'])=='normal'
 for w,n in (('--cpu','processor'),('--card','graphics card'))[:1+S.built('egypt_card')]:
